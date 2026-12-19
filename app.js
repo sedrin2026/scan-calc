@@ -4,8 +4,12 @@ const OCR_URL='https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/tesseract.mi
 let stream=null,worker=null,workerPromise=null,scriptPromise=null,active=false,session=0,timer=0,busy=false,stable='',hits=0,empty=0,locked='',lastPrice=null,blockedPrice=null,pass=0,manualCandidate=null,readEpoch=0,numericWorker=null,numericPromise=null,numericFailures=0,numericEmpty=0,numericTimer=0;
 function status(t,type=''){const e=$('status');e.textContent=t;e.className='status '+type}
 function render(){
- const s=engine.state,n=s.total,shown=n===null?'0':n.toLocaleString('ja-JP',{maximumFractionDigits:10,useGrouping:true});
- $('result').textContent=shown;$('result').classList.toggle('small',shown.length>9);$('formula').textContent=s.expr||' ';
+ const s=engine.state,shown=s.answer===null?'0':s.answer.toLocaleString('ja-JP',{maximumFractionDigits:10,useGrouping:true});
+ $('expression').textContent=s.expr||'0円';$('expression').classList.toggle('long',s.expr.length>24);
+ $('answerLine').hidden=!s.solved;$('display').classList.toggle('solved',s.solved);
+ $('result').textContent=shown;$('result').classList.toggle('small',shown.length>9);
+ $('formula').textContent=s.solved?'計算結果':(s.hasValue?'計算式（＝で計算）':'最初の金額をスキャン');
+ $('hint').textContent=s.solved?'タップで手動入力・取消':'未計算 ・ タップで手動入力・取消';
  document.querySelectorAll('[data-key]').forEach(b=>b.classList.toggle('selected',b.dataset.key===s.pending));
 }
 function clearScanBadge(){scanner.classList.remove('success');$('scanOk').hidden=true}
@@ -60,7 +64,7 @@ function numericCandidate(text){
 function presentNumeric(full,trim){
  const a=numericCandidate(full?.text),b=trim?numericCandidate(trim.text):null,sa=ScanCalc.signature(a),sb=ScanCalc.signature(b);
  if(sa&&sa===sb&&a.kind==='number'&&b.kind==='number'&&Number(trim.confidence)>=45){
-   if(sa!==locked){status('数字専用OCR：2つの読み取りが一致','good');submitCandidate(a,sa)}
+   if(sa!==locked){status('数字専用OCR：候補を確認してください','good');submitCandidate(a,sa)}
    return true;
  }
  // Restricted OCR can mistake a unit for a digit or ignore a character. Never auto-confirm the uncorroborated value.
@@ -74,9 +78,7 @@ async function readNumeric(views,token,epoch){
  try{
   await numericWorker.setParameters({tessedit_pageseg_mode:'8',tessedit_char_whitelist:'0123456789.,%'});
   const full=(await numericWorker.recognize(views.full)).data;if(!active||token!==session||epoch!==readEpoch)return false;
-  // Put the full candidate on screen immediately; the trimmed view may then confirm it.
-  const a=numericCandidate(full.text),sig=ScanCalc.signature(a);
-  if(sig&&sig!==locked)preview('数字候補 '+resultLabel(a)+' をタップで採用',a);
+  // Compare the two views before presenting a stable candidate.
   let trim=null;
   if(views.trim){
     await numericWorker.setParameters({tessedit_pageseg_mode:'7',tessedit_char_whitelist:'0123456789.,%'});
@@ -86,7 +88,10 @@ async function readNumeric(views,token,epoch){
   return presentNumeric(full,trim);
  }catch(e){const w=numericWorker;numericWorker=null;numericPromise=null;try{await w?.terminate()}catch{}return false}
 }
-function resetDetection(){++readEpoch;stable='';hits=0;empty=0;manualCandidate=null;$('ocrPreview').disabled=true;$('ocrPreview').classList.remove('candidate')}
+function clearCandidate(){
+ manualCandidate=null;$('ocrPreview').disabled=true;$('candidateRow').hidden=true;
+}
+function resetDetection(){++readEpoch;stable='';hits=0;empty=0;clearCandidate();}
 function stopCamera(message='スキャン停止中。タップで再開できます。'){
  idleNumeric();
  active=false;++session;clearTimeout(timer);if(stream){stream.getTracks().forEach(t=>t.stop());stream=null}video.srcObject=null;scanner.classList.remove('active','success');$('scanOk').hidden=true;$('cover').hidden=false;$('live').hidden=true;resetDetection();status(message);
@@ -94,7 +99,7 @@ function stopCamera(message='スキャン停止中。タップで再開できま
 async function startCamera(){
  if(active)return;
  if(!navigator.mediaDevices?.getUserMedia){status('HTTPSの公開URLで開いてください。手動入力も利用できます。','warn');return}
- active=true;clearTimeout(numericTimer);numericFailures=0;clearScanBadge();$('ocrPreview').textContent='読取文字：―';const token=++session;status('カメラの使用を許可してください');
+ active=true;clearTimeout(numericTimer);numericFailures=0;clearScanBadge();$('ocrRaw').textContent='読取文字：―';const token=++session;status('カメラの使用を許可してください');
  $('cover').hidden=true;scanner.classList.add('active');$('live').hidden=false;
  try{
    const s=await navigator.mediaDevices.getUserMedia({audio:false,video:{facingMode:{ideal:'environment'},width:{ideal:1280},height:{ideal:720}}});
@@ -135,32 +140,61 @@ function enhanceFrame(mode){
  ctx.putImageData(img,0,0);
 }
 function schedule(token,delay=300){clearTimeout(timer);timer=setTimeout(()=>scan(token),delay)}
-function preview(text,candidate=null){
- const e=$('ocrPreview');manualCandidate=candidate;e.textContent=text;e.disabled=!candidate;e.classList.toggle('candidate',!!candidate);
+// A recognized discount must apply to the existing total, never to a stray digit in its image.
+function contextual(x){
+ if(!x)return x;
+ const s=engine.state;
+ if(x.kind==='combined'&&s.hasValue&&!s.pending)return {kind:'discount',discount:x.discount};
+ return x;
 }
-function submitCandidate(x,sig){
- locked=sig;const s=engine.state;
- let candidate=x;
- if(x.kind==='combined'&&s.pending&&blockedPrice===x.n){status('次の商品へカメラを移してください','warn');return}
- if(x.kind==='number'&&s.pending&&blockedPrice===x.n){status('同じ価格です。いったんカメラを離してください','warn');return}
- if(x.kind==='combined'&&!s.pending&&s.total!==null&&lastPrice===x.n)candidate={kind:'discount',discount:x.discount};
- if(x.kind==='number'&&s.pending&&blockedPrice!==x.n)blockedPrice=null;
+function canOffer(x){
+ const s=engine.state;
+ if(!x||!ScanCalc.signature(x))return false;
+ if(x.kind==='discount')return s.hasValue&&!s.pending&&!s.discounts.includes(x.discount.type+':'+x.discount.n);
+ return !s.hasValue||!!s.pending;
+}
+function preview(text,candidate=null){
+ $('ocrRaw').textContent=text;
+ if(!candidate)return;
+ const x=contextual(candidate),sig=ScanCalc.signature(x);if(!canOffer(x)||sig===locked)return;
+ if(manualCandidate)return;
+ manualCandidate=JSON.parse(JSON.stringify(x));$('ocrPreview').textContent=resultLabel(x)+' をタップで確定';
+ $('ocrPreview').disabled=false;$('candidateRow').hidden=false;
+ status('候補を確認してタップしてください','good');
+}
+function submitCandidate(x,sig,{manual=false}={}){
+ const candidate=contextual(x);sig=ScanCalc.signature(candidate);
+ if(!sig)return false;
+ const s=engine.state;
+ if(!manual){preview('読取候補：'+resultLabel(candidate),candidate);return false}
+ if((candidate.kind==='number'||candidate.kind==='combined')&&s.pending&&blockedPrice===candidate.n){
+   status('同じ価格です。いったんカメラを離してください','warn');clearCandidate();return false;
+ }
+ if(!canOffer(candidate)){status('次の演算キー、またはクリアを選んでください','warn');clearCandidate();return false}
  const r=engine.accept(candidate);
- if(r.ok&&(candidate.kind==='number'||candidate.kind==='combined')){lastPrice=candidate.n;blockedPrice=null}
- feedback(r,candidate);if(!r.ok&&!s.pending&&s.total!==null&&(candidate.kind==='number'||candidate.kind==='combined')){status(resultLabel(candidate)+' を認識。＋などの演算キー、またはクリア','warn');}preview((r.ok?'読取確定：':'未適用：')+resultLabel(candidate));
+ if(r.ok){
+   ++readEpoch;locked=sig;clearCandidate();
+   if(candidate.kind==='number'||candidate.kind==='combined'){lastPrice=candidate.n;blockedPrice=null}
+   feedback(r,candidate);$('ocrRaw').textContent='読取確定：'+resultLabel(candidate);
+   status('計算式に確定。続けてスキャン、または＝で計算','good');
+ }else{feedback(r,candidate);$('ocrRaw').textContent='未確定：'+resultLabel(candidate);clearCandidate()}
+ return r.ok;
 }
 $('ocrPreview').onclick=()=>{
  const x=manualCandidate;if(!x)return;const sig=ScanCalc.signature(x);if(!sig)return;
- if(sig===locked){preview('この内容は確認済みです');return}
- ++readEpoch;submitCandidate(x,sig);
+ ++readEpoch;submitCandidate(x,sig,{manual:true});
+};
+$('rejectCandidate').onclick=()=>{
+ const x=manualCandidate;resetDetection();if(x)locked=ScanCalc.signature(x);
+ status('候補を取り消しました。枠を合わせ直してください');
 };
 function onOCR(data,handSuggestion=null,deferUnlock=false){
- const raw=String(data.text||'').trim().replace(/\s+/g,' ').slice(0,65),x=ScanCalc.analyze(data.text),confidence=Number(data.confidence||0),sig=ScanCalc.signature(x);
+ const raw=String(data.text||'').trim().replace(/\s+/g,' ').slice(0,65),x=contextual(ScanCalc.analyze(data.text)),confidence=Number(data.confidence||0),sig=ScanCalc.signature(x);
  const display='読取文字：'+(raw||'―')+(raw?' ('+Math.round(confidence)+'%)':'');
  preview(display);
  // Normal OCR: high confidence confirms immediately; uncertain candidates need two matches.
  // The independent handwritten-digit model always requires two distinct frames.
- const handParsed=handSuggestion?.complete?ScanCalc.analyze(handSuggestion.text):null,handSig=ScanCalc.signature(handParsed);
+ const handParsed=handSuggestion?.complete?contextual(ScanCalc.analyze(handSuggestion.text)):null,handSig=ScanCalc.signature(handParsed);
  const agreed=!!(sig&&handSig===sig&&handSuggestion.confidence>=.80);
  const conflict=!!(sig&&handSig&&handSig!==sig&&handSuggestion.high);
  const threshold=agreed?20:25;
@@ -170,7 +204,7 @@ function onOCR(data,handSuggestion=null,deferUnlock=false){
    if(x?.kind==='ambiguous'&&confidence>=25)status(x.reason,'warn');
    else if(empty>=2&&$('scanOk').hidden)status('読み取り中…枠に文字を大きく入れてください');
    const fallback=handSuggestion&&handSuggestion.confidence>=.48?ScanCalc.analyze(handSuggestion.text):null;
-   if(sig&&confidence>=12&&sig!==locked)preview('候補 '+resultLabel(x)+' をタップで採用',x);
+   if(sig&&confidence>=12&&sig!==locked&&!(x.kind==='number'&&x.n<10&&!engine.state.hasValue))preview('候補 '+resultLabel(x)+' をタップで採用',x);
    else if(ScanCalc.signature(fallback)&&ScanCalc.signature(fallback)!==locked)preview('手書き候補 '+resultLabel(fallback)+' をタップで採用',fallback);
    return;
  }
@@ -178,18 +212,21 @@ function onOCR(data,handSuggestion=null,deferUnlock=false){
  if(sig===stable)hits++;else{stable=sig;hits=1}
  if(sig===locked)return;
  if(conflict){status('読み取り候補が異なります。表示を確認してください。','warn');preview('候補 '+resultLabel(x)+' をタップで採用',x);return}
+ const bareSmall=x.kind==='number'&&x.n<10&&!engine.state.hasValue;
  const required=(agreed||confidence>=55)?1:2;
+ if(bareSmall&&!agreed){if(confidence>=55)preview('1桁の価格を確認',x);status('価格を確認してください');return}
  if(hits<required){status('認識候補：'+resultLabel(x));preview('候補 '+resultLabel(x)+' をタップで採用',x);return}
  submitCandidate(x,sig);
 }
 async function scan(token){
  if(!active||token!==session||document.hidden)return;
+ if(manualCandidate){schedule(token,180);return}
  if(busy||!getFrame()){schedule(token,350);return}
  busy=true;
  try{
     let handwritten=null;
     try{handwritten=window.HandRead?.read(canvas)||null}catch{}
-    if(handwritten?.complete&&handwritten.confidence>=.65){
+    if(!worker&&handwritten?.complete&&handwritten.confidence>=.65){
       const suggestion=ScanCalc.analyze(handwritten.text),sig=ScanCalc.signature(suggestion);
       if(sig&&sig!==locked)preview('手書き候補 '+resultLabel(suggestion)+' をタップで採用',suggestion);
     }
@@ -200,7 +237,7 @@ async function scan(token){
     await worker.setParameters({tessedit_pageseg_mode:mode===1?'6':'11',preserve_interword_spaces:'1'});
     const {data}=await worker.recognize(canvas);
     if(active&&token===session&&epoch===readEpoch){
-      onOCR(data,handwritten,!!numericViews);if(hits!==1||stable===locked)pass++;
+      onOCR(data,handwritten,!!numericViews);if(epoch!==readEpoch||manualCandidate)return;if(hits!==1||stable===locked)pass++;
       const parsed=ScanCalc.analyze(data.text),sig=ScanCalc.signature(parsed),conf=Number(data.confidence||0);
       if(!sig||conf<25){
         numericFailures++;
@@ -217,6 +254,7 @@ async function scan(token){
 scanner.onclick=()=>active?stopCamera():startCamera();
 document.querySelectorAll('[data-key]').forEach(b=>b.onclick=()=>{
  const op=b.dataset.key;
+ if(manualCandidate){if(op==='='&&engine.state.hasValue&&!engine.state.pending){resetDetection()}else{status('先に読み取り候補を確定するか、×で取り消してください','warn');return}}
  if(['+','-','×','÷'].includes(op))blockedPrice=lastPrice;
  feedback(engine.key(op));resetDetection();
 });

@@ -1,4 +1,4 @@
-/* SCAN CALC: pure recognition parser and immediate-entry calculator. */
+/* SCAN CALC: pure recognition parser and deferred-expression calculator. */
 (function(root,factory){const api=factory();if(typeof module==='object'&&module.exports)module.exports=api;else root.ScanCalc=api})(globalThis,function(){
 'use strict';
 const num='(?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\\.[0-9]+)?';
@@ -52,50 +52,95 @@ function analyze(input){
  return null;
 }
 function create(){
- let s={total:null,pending:null,last:null,expr:'',discounts:[]},history=[];
+ let s={tokens:[],answer:null,solved:false,discounts:[]},history=[];
  const save=()=>{history.push(JSON.parse(JSON.stringify(s)));if(history.length>100)history.shift()};
  const fail=message=>({ok:false,message});
  const ok=message=>({ok:true,message});
- function binary(a,op,b){return op==='+'?a+b:op==='-'?a-b:op==='×'?a*b:a/b}
- function applyNumber(n){
-   if(!valid(n)||n<0)return fail('数字を確認してください');
-   if(s.total!==null&&!s.pending)return fail('次の演算キーを押してください');
-   let expr=String(n),total=n,last=null;
-   if(s.pending){let a=s.total,op=s.pending;total=binary(a,op,n);if(!valid(total))return fail('計算できません（0で割れません）');expr=a+' '+op+' '+n;last={a,op,b:n}}
-   save();s={total:round(total),pending:null,last,expr,discounts:[]};return ok('数字を認識しました');
+ const hasValue=()=>s.tokens.some(t=>t.kind==='number');
+ const pending=()=>s.tokens.at(-1)?.kind==='op'?s.tokens.at(-1).op:null;
+ const format=n=>String(n).replace(/-/g,'−');
+ function expression(){
+   return s.tokens.map((t,i)=>{
+     if(t.kind==='op')return t.op==='-'?'−':t.op;
+     if(t.kind==='number'){
+       const prev=s.tokens[i-1],next=s.tokens[i+1];
+       return format(t.n)+((prev?.kind==='op'&&['×','÷'].includes(prev.op))||next?.kind==='percent'?'':'円');
+     }
+     if(t.kind==='discount')return t.n+(t.type==='percent'?'％割引':'円引き');
+     if(t.kind==='percent')return '％';
+     return '';
+   }).join(' ').replace(/ (?=％)/g,'');
  }
- function discount(d){
-   if(s.total===null)return fail('先に価格を読み取ってください');
-   if(s.pending)return fail('先に次の数字を読み取ってください');
-   const key=d.type+':'+d.n;if(s.discounts.includes(key))return fail('この割引は適用済みです');
-   if(!valid(d.n)||d.n<0||(d.type==='percent'&&d.n>100))return fail('割引を確認してください');
-   const a=s.total,total=d.type==='percent'?a*(1-d.n/100):a-d.n;
-   if(!valid(total))return fail('計算できません');
-   save();s={total:round(total),pending:null,last:null,expr:a+' − '+d.n+(d.type==='percent'?'%':'円'),discounts:[...s.discounts,key]};return ok('割引を適用しました');
+ function resume(){
+   if(s.solved){s.tokens=[{kind:'number',n:s.answer}];s.solved=false;s.answer=null}
+ }
+ function addNumber(n){
+   if(!valid(n)||n<0)return fail('数字を確認してください');
+   if(hasValue()&&!pending())return fail('次の演算キーを押してください');
+   s.tokens.push({kind:'number',n});s.discounts=[];s.solved=false;s.answer=null;
+   return ok('金額を計算式に確定しました');
+ }
+ function addDiscount(d){
+   if(!hasValue())return fail('先に価格を読み取ってください');
+   if(pending())return fail('先に次の数字を読み取ってください');
+   if(!d||!valid(d.n)||d.n<0||(d.type==='percent'&&d.n>100)||!['percent','amount'].includes(d.type))return fail('割引を確認してください');
+   const key=d.type+':'+d.n;if(s.discounts.includes(key))return fail('この割引は入力済みです');
+   resume();s.tokens.push({kind:'discount',type:d.type,n:d.n});s.discounts.push(key);
+   return ok('割引を計算式に確定しました。＝で計算');
  }
  function accept(x){
    if(!x||x.kind==='ambiguous')return fail(x?.reason||'数字が見つかりません');
-   if(x.kind==='number')return applyNumber(x.n);
-   if(x.kind==='discount')return discount(x.discount);
-   if(x.kind==='combined'){const first=applyNumber(x.n);if(!first.ok)return first;const next=discount(x.discount);if(next.ok&&history.length>=2){history.splice(history.length-1,1)}return next}
-   return fail('読み取れません');
+   const before=JSON.stringify(s);let r;
+   if(x.kind==='number')r=addNumber(x.n);
+   else if(x.kind==='discount')r=addDiscount(x.discount);
+   else if(x.kind==='combined'){
+     if(hasValue()&&!pending())r=addDiscount(x.discount);
+     else{r=addNumber(x.n);if(r.ok)r=addDiscount(x.discount)}
+   }else r=fail('読み取れません');
+   if(!r.ok){s=JSON.parse(before);return r}
+   history.push(JSON.parse(before));if(history.length>100)history.shift();return r;
+ }
+ function binary(a,op,b){return op==='+'?a+b:op==='-'?a-b:op==='×'?a*b:a/b}
+ function evaluate(){
+   const t=s.tokens;let a=t[0]?.n;if(!valid(a))return null;let i=1;
+   if(t[i]?.kind==='percent'){a/=100;i++}
+   while(i<t.length){
+     const k=t[i++];
+     if(k.kind==='discount')a=k.type==='percent'?a*(1-k.n/100):a-k.n;
+     else if(k.kind==='percent')a/=100;
+     else if(k.kind==='op'){
+       const bToken=t[i++];if(bToken?.kind!=='number')return null;let b=bToken.n;
+       if(t[i]?.kind==='percent'){b=k.op==='+'||k.op==='-'?a*b/100:b/100;i++}
+       a=binary(a,k.op,b);
+     }else return null;
+     if(!valid(a))return null;
+     a=round(a);
+   }
+   return valid(a)?round(a):null;
  }
  function key(op){
-   if(s.total===null)return fail('先に数字を読み取ってください');
-   if(['+','-','×','÷'].includes(op)){save();s.pending=op;s.last=null;s.expr=s.total+' '+op;return ok('次の数字をスキャン')}
-   if(op==='='){if(s.pending)return fail('次の数字を読み取ってください');save();s.last=null;s.expr=String(s.total);return ok('計算結果')}
+   if(!hasValue())return fail('先に数字を読み取ってください');
+   if(['+','-','×','÷'].includes(op)){
+     save();resume();if(pending())s.tokens[s.tokens.length-1]={kind:'op',op};else s.tokens.push({kind:'op',op});
+     return ok('次の数字をスキャンして採用');
+   }
+   if(op==='='){
+     if(pending())return fail('次の数字を読み取ってください');
+     if(s.solved)return ok('計算結果');
+     const n=evaluate();if(n===null)return fail('計算できません。式を確認してください');
+     save();s.answer=n;s.solved=true;return ok('計算結果を表示しました');
+   }
    if(op==='%'){
-     if(s.pending)return fail('割合の数字を読み取ってください');
-     let a=s.total,total=a/100,expr=a+' %';
-     if(s.last){const {a:left,op:prev,b}=s.last;const rhs=prev==='+'||prev==='-'?left*b/100:b/100;total=binary(left,prev,rhs);expr=left+' '+prev+' '+b+'%'}
-     if(!valid(total))return fail('計算できません');
-     save();s={total:round(total),pending:null,last:null,expr,discounts:[]};return ok('パーセント計算');
+     if(pending())return fail('割合の数字を読み取ってください');
+     if(!s.solved&&s.tokens.at(-1)?.kind==='percent')return fail('％は入力済みです');
+     save();resume();s.tokens.push({kind:'percent'});return ok('％を入力しました。＝で計算');
    }
    return fail('演算を選択してください');
  }
+ function replaceNumber(n){if(!valid(n)||n<0)return fail('数字を確認してください');save();s={tokens:[{kind:'number',n}],answer:null,solved:false,discounts:[]};return ok('新しい価格を確定しました')}
  function undo(){if(!history.length)return fail('戻せる計算がありません');s=history.pop();return ok('1つ前に戻しました')}
- function clear(){save();s={total:null,pending:null,last:null,expr:'',discounts:[]};return ok('クリアしました')}
- return {accept,key,undo,clear,get state(){return JSON.parse(JSON.stringify(s))}};
+ function clear(){save();s={tokens:[],answer:null,solved:false,discounts:[]};return ok('クリアしました')}
+ return {accept,key,undo,clear,replaceNumber,get state(){return {...JSON.parse(JSON.stringify(s)),hasValue:hasValue(),pending:pending(),expr:expression(),total:s.solved?s.answer:null}}};
 }
 function signature(x){return x?.kind==='number'?'n:'+x.n:x?.kind==='discount'?'d:'+x.discount.type+':'+x.discount.n:x?.kind==='combined'?'c:'+x.n+':'+x.discount.type+':'+x.discount.n:''}
 return {analyze,create,signature,normal};
