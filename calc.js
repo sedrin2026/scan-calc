@@ -14,7 +14,18 @@ function analyze(input){
  for(const m of flat.matchAll(new RegExp('('+num+')割(?:引き?|OFF)?','gi')))d('percent',val(m[1])*10);
  for(const m of flat.matchAll(new RegExp('('+num+')円(?:引き?|OFF|値引き?)','gi')))d('amount',val(m[1]));
  if(/半額|半値/.test(flat))d('percent',50);
- if(!discounts.length&&new RegExp('^('+num+')%$').test(flat))d('percent',val(flat.slice(0,-1)));
+ // A bare percentage on a sticker is a discount when isolated, or when paired with an explicit price.
+ if(!discounts.length){
+   const bare=[...flat.matchAll(new RegExp('('+num+')%','g'))];
+   if(bare.length>1)return {kind:'ambiguous',reason:'複数の割合が見えています'};
+   if(bare.length===1){
+     const rest=flat.replace(bare[0][0],'').replace(/^\|+|\|+$/g,'');
+     const priceLike=new RegExp('^(?:税込[:：()]*)?(?:￥)?'+num+'円?(?:\\(?税込\\)?)?$').test(rest);
+     if(!rest||priceLike||/税込|円|￥/.test(rest)){
+       const n=val(bare[0][1]);if(n>100)return {kind:'ambiguous',reason:'割引率を確認してください'};d('percent',n);
+     }
+   }
+ }
  const unique=[...new Map(discounts.map(x=>[x.type+':'+x.n,x])).values()];if(unique.length>1)return {kind:'ambiguous',reason:'複数の割引が見えています'};
  if(/(?:税抜|税別|本体価格)/.test(flat)&&!/税込/.test(flat))return {kind:'ambiguous',reason:'税込価格をスキャンしてください'};
  // Remove discount expressions before extracting prices.
@@ -24,7 +35,7 @@ function analyze(input){
  if(!prices.length)for(const m of clean.matchAll(new RegExp('('+num+')円?\\(?税込\\)?','g')))prices.push(val(m[1]));
  if(!prices.length&&!/税込/.test(clean)){
    for(const m of clean.matchAll(new RegExp('(?:￥('+num+')|('+num+')円)','g')))prices.push(val(m[1]||m[2]));
-   if(!prices.length&&!unique.length&&new RegExp('^'+num+'$').test(clean)&&clean.replace(/\D/g,'').length<=8)prices.push(val(clean));
+   if(!prices.length){const isolated=clean.replace(/^\|+|\|+$/g,'');if(new RegExp('^'+num+'$').test(isolated)&&isolated.replace(/\D/g,'').length<=8)prices.push(val(isolated));}
  }
  prices=[...new Set(prices.filter(n=>valid(n)&&n>=0))];
  if(prices.length>1)return {kind:'ambiguous',reason:'複数の価格が見えています'};

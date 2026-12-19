@@ -18,3 +18,10 @@ video{width:100%;height:100%;object-fit:cover;position:absolute;inset:0} .scanne
 footer{font-size:10px;text-align:center;color:#80a8b4;flex:none;line-height:1.15}
 dialog{border:1px solid var(--edge);border-radius:16px;max-width:min(92vw,420px);width:100%;background:#05222e;color:white;padding:19px;box-shadow:0 0 30px #12c4ed55}dialog::backdrop{background:#000b}dialog h2{font-size:19px;margin:0 0 14px}dialog label{display:block;color:var(--muted);font-size:13px}dialog input{width:100%;font-size:26px;background:#030e17;border:1px solid #41d8ed;color:white;border-radius:8px;padding:10px;margin-top:6px}dialog p{min-height:1.2em;font-size:13px;color:#ffe497}.dialogkeys{display:grid;grid-template-columns:1fr 1fr;gap:8px}.dialogkeys button{min-height:46px;border:1px solid #39cbe2;border-radius:8px;background:#0a3e50;font-size:14px}
 @media(max-height:590px){.shell{padding:9px;gap:5px}.display{min-height:84px}.keys button{height:52px}.status{font-size:11px}header{padding:0}.scanner{min-height:110px}}
+
+/* V2: visible recognition diagnostics and persistent confirmation. */
+.status-area{flex:none;min-height:43px;display:grid;align-content:center;gap:2px;text-align:center}
+.status-area .status{min-height:0;line-height:1.2}
+.ocr-preview{color:#8ec8d6;font-size:11px;white-space:nowrap;text-overflow:ellipsis;overflow:hidden;line-height:1.3;padding:0 3px;font-variant-numeric:tabular-nums}
+.scan-ok{position:absolute;left:50%;bottom:5px;transform:translateX(-50%);max-width:95%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;padding:4px 12px;border:1px solid #7bffad;border-radius:8px;color:#b7ffcc;background:#04351ae8;box-shadow:0 0 10px #5aff8f88;font-size:clamp(11px,3.7vw,15px);font-weight:650;letter-spacing:.04em;pointer-events:none}
+@media(max-height:590px){.status-area{min-height:34px}.ocr-preview{font-size:10px}}
