@@ -5,7 +5,7 @@ const num='(?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\\.[0-9]+)?';
 const val=s=>Number(s.replace(/,/g,''));
 const valid=n=>Number.isFinite(n)&&Math.abs(n)<=1e12;
 const round=n=>Number(n.toPrecision(13));
-function normal(s){return String(s||'').normalize('NFKC').replace(/[−‐–—]/g,'-').replace(/¥/g,'￥').replace(/(?<=\d)[ \t]+(?=\d)/g,'|').replace(/[ \t]/g,'').replace(/税込み|税込価格/g,'税込').replace(/税抜き/g,'税抜').replace(/(?:パーセント|パーセン卜)/gi,'%').replace(/％/g,'%').replace(/\r/g,'').trim()}
+function normal(s){return String(s||'').normalize('NFKC').replace(/[−‐–—]/g,'-').replace(/¥/g,'￥').replace(/(?<=\d)[ \t]+(?=\d)/g,'|').replace(/[ \t]/g,'').replace(/稅/g,'税').replace(/半[ \t\r\n]+([額値])/g,'半$1').replace(/税[ \t\r\n]+込/g,'税込').replace(/税込み|税込価格|税こみ|税コミ/g,'税込').replace(/税抜き/g,'税抜').replace(/(?:パーセント|パーセン卜)/gi,'%').replace(/％/g,'%').replace(/\r/g,'').trim()}
 function repairNumerals(s){
  return s.replace(/(^|[^0-9A-Za-z])([0-9IlOoO]+)(?=(?:円|%|割|$))/g,(all,lead,token)=>{
    if(!/[0-9]/.test(token)||!/[IlOoO]/.test(token))return all;
@@ -13,8 +13,23 @@ function repairNumerals(s){
    return lead+token.replace(/[Il]/g,'1').replace(/[Oo]/g,'0');
  });
 }
+// Discard code fields and unmarked barcode-length numbers, never currency-marked prices.
+function removeNoise(input){
+ return String(input||'').normalize('NFKC').split(/\r?\n/).map(line=>{
+   let s=line.replace(/(?:軽減税率|消費税率|税率|消費税)\s*[:：]?\s*\d+(?:\.\d+)?\s*[%％]/g,' ').replace(/(?:JAN(?:コード)?|バーコード|商品(?:番号|コード)|品番|品目コード|型番|CODE|SKU)\s*[:：#]?\s*[A-Z0-9]+(?:[- ]+[A-Z0-9]+)*/gi,m=>{
+     // Do not eat a neighboring monetary amount or discount starting after a space.
+     return m.replace(/(?:JAN(?:コード)?|バーコード|商品(?:番号|コード)|品番|品目コード|型番|CODE|SKU)\s*[:：#]?\s*[A-Z0-9-]+/i,' ');
+   });
+   const compact=s.trim().replace(/[ \t-]/g,'');
+   if(/^\d{8}$|^\d{12,14}$/.test(compact))return '';
+   return s.replace(/(^|[^0-9.,])(\d{8}|\d{12,14})(?![0-9.,])(?!(?:\s*)(?:円|%|％|割|税込))/g,(all,lead,digits,at,src)=>{
+      const before=src.slice(0,at+lead.length);
+      return /(?:税込|価格|売価|[￥¥])\s*[:：()]*\s*$/.test(before)?all:lead+' ';
+   });
+ }).join('\n');
+}
 function analyze(input){
- const s=repairNumerals(normal(input)).replace(/([一二三四五六七八九])割/g,(_,n)=>('一二三四五六七八九'.indexOf(n)+1)+'割'),flat=s.replace(/(税込|￥)\n+/g,'$1').replace(/\n+(?=円|%|引き?|OFF)/gi,'').replace(/\n+/g,'|').replace(/オフ/gi,'OFF').replace(/(^|[|:：])OFF[:：]?(\d+(?:\.\d+)?)(%|円)/gi,'$1$2$3OFF');if(!s)return null;
+ const s=repairNumerals(normal(removeNoise(input))).replace(/([一二三四五六七八九])割/g,(_,n)=>('一二三四五六七八九'.indexOf(n)+1)+'割'),flat=s.replace(/(税込|￥)\n+/g,'$1').replace(/\n+(?=円|%|引き?|OFF)/gi,'').replace(/\n+/g,'|').replace(/オフ/gi,'OFF').replace(/(^|[|:：])OFF[:：]?(\d+(?:\.\d+)?)(%|円)/gi,'$1$2$3OFF');if(!s)return null;
  const discounts=[];
  function d(type,n){if(valid(n)&&n>=0&&(type!=='percent'||n<=100))discounts.push({type,n})}
  for(const m of flat.matchAll(new RegExp('('+num+')%(?:引き?|OFF|割引|値引き?)','gi')))d('percent',val(m[1]));
@@ -36,8 +51,23 @@ function analyze(input){
  const unique=[...new Map(discounts.map(x=>[x.type+':'+x.n,x])).values()];if(unique.length>1)return {kind:'ambiguous',reason:'複数の割引が見えています'};
  if(/(?:税抜|税別|本体価格)/.test(flat)&&!/税込/.test(flat))return {kind:'ambiguous',reason:'税込価格をスキャンしてください'};
  // Remove discount expressions before extracting prices.
- const clean=flat.replace(new RegExp(num+'%(?:引き?|OFF|割引|値引き?)?','gi'),'|').replace(new RegExp(num+'割(?:引き?|OFF)?','gi'),'|').replace(new RegExp(num+'円(?:引き?|OFF|値引き?)','gi'),'|').replace(/半額|半値/g,'|');
- let prices=[],priceExplicit=true;
+ let clean=flat.replace(new RegExp(num+'%(?:引き?|OFF|割引|値引き?)?','gi'),'|').replace(new RegExp(num+'割(?:引き?|OFF)?','gi'),'|').replace(new RegExp(num+'円(?:引き?|OFF|値引き?)','gi'),'|').replace(/半額|半値/g,'|');
+ // OCR sometimes inserts spaces between each glyph of a price. Rejoin only short
+ // digit groups with explicit currency context, never two complete prices.
+ let joined=false,splitAmbiguous=false;
+ const joinDigits=(all,lead,digits,tail)=>{
+   const bits=digits.split('|');
+   if(bits.length<2)return all;
+   if(bits.every(b=>/^\d+$/.test(b))&&bits.join('').length<=8&&
+      (bits.every(b=>b.length===1)||(bits.length===2&&bits.some(b=>b.length===1)&&bits.every(b=>b.length<=2)))){
+     joined=true;return lead+bits.join('')+tail;
+   }
+   splitAmbiguous=true;return all;
+ };
+ clean=clean.replace(/((?:税込|価格|売価|￥)[:：()]*(?:￥)?)(\d+(?:\|\d+)+)(円|(?=\|*$))/g,joinDigits);
+ clean=clean.replace(/(^|[^\d|])(\d+(?:\|\d+)+)(円)/g,joinDigits);
+ if(splitAmbiguous)return {kind:'ambiguous',reason:'金額が複数に分かれて見えています'};
+ let prices=[],priceExplicit=!joined;
  for(const m of clean.matchAll(new RegExp('税込[:：()]*(?:￥)?('+num+')(?:円)?','g')))prices.push(val(m[1]));
  if(!prices.length)for(const m of clean.matchAll(new RegExp('('+num+')円?\\(?税込\\)?','g')))prices.push(val(m[1]));
  if(!prices.length&&!/税込/.test(clean)){
@@ -51,6 +81,19 @@ function analyze(input){
  if(prices.length===1)return {kind:'number',n:prices[0]};
  if(unique.length)return {kind:'discount',discount:unique[0]};
  return null;
+}
+// For an imperfect OCR line, recover only a unique sufficiently long number as a
+// manual-confirmation candidate; never guess a tax-exclusive price or discount.
+function recoverPrice(input){
+ const s=repairNumerals(normal(removeNoise(input))),flat=s.replace(/\n+/g,'|');
+ if(!flat||flat.length>50||/(?:%|割|半|額|OFF|オフ|引き?|税抜|税別|本体価格|年|月|日|点|個|本|[0-9]:[0-9])/i.test(flat))return null;
+ const groups=[...flat.matchAll(new RegExp(num,'g'))];
+ if(groups.length!==1)return null;
+ const m=groups[0],n=val(m[0]);
+ if(!valid(n)||n<10||m[0].replace(/\D/g,'').length>8)return null;
+ // A single number with a garbled short label is a candidate, not an automatic result.
+ if(!/(?:税込|税|価格|売価|円|￥|門|圓)/.test(flat)&& (flat.length>m[0].length+4||!/[一-龯ぁ-んァ-ン]/.test(flat)))return null;
+ return {kind:'number',n,recovered:true};
 }
 // Strict arithmetic parser for an optional manually entered parenthesized expression.
  // No eval; only numbers, arithmetic operators, parentheses and postfix percent are accepted.
@@ -226,5 +269,5 @@ function create(){
  return {accept,acceptFormula,autoCombined,key,undo,clear,replaceNumber,setMode,get state(){return {...JSON.parse(JSON.stringify(s)),mode:calculationMode,hasValue:hasValue(),pending:pending(),expr:expression(),fullExpr:expression(true),total:s.solved?s.answer:null}}};
 }
 function signature(x){return x?.kind==='number'?'n:'+x.n:x?.kind==='discount'?'d:'+x.discount.type+':'+x.discount.n:x?.kind==='combined'?'c:'+x.n+':'+x.discount.type+':'+x.discount.n:''}
-return {analyze,create,signature,normal,parseFormula};
+return {analyze,recoverPrice,removeNoise,create,signature,normal,parseFormula};
 });

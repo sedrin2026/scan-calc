@@ -79,19 +79,44 @@ function presentNumeric(full,trim){
  return false;
 }
 async function readNumeric(views,token,epoch){
- if(!numericWorker||!views)return false;
+ const w=numericWorker||worker;if(!w||!views||views.blocked)return false;
+ const current=()=>active&&token===session&&epoch===readEpoch&&!manualCandidate;
  try{
-  await numericWorker.setParameters({tessedit_pageseg_mode:'8',tessedit_char_whitelist:'0123456789.,%'});
-  const full=(await numericWorker.recognize(views.full)).data;if(!active||token!==session||epoch!==readEpoch)return false;
+  if(views.price){
+    // The expanded local model is fast on isolated glyphs. Offer only a strong
+    // digit candidate, never calculate until the user confirms it.
+    let hand=null;try{hand=window.HandRead?.read(views.price)||null}catch{}
+    const hx=hand?.complete?ScanCalc.analyze(hand.text):null;
+    if(hx?.kind==='number'&&hx.n>=10&&hand.high){
+      preview('手書き数字候補：'+resultLabel(hx),hx);if(manualCandidate)return true;
+    }
+    await w.setParameters({tessedit_pageseg_mode:numericFailures%2===1?'8':'13',tessedit_char_whitelist:'0123456789.,%'});
+    const focused=(await w.recognize(views.price)).data;if(!current())return false;
+    const x=numericCandidate(focused.text),nc=Number(focused.confidence);
+    if(hx?.kind==='number'&&hx.n>=10&&hand.confidence>=.82&&(!x||nc<45)){
+      preview('手書き数字候補：'+resultLabel(hx),hx);if(manualCandidate)return true;
+    }
+    if(x?.kind==='number'&&x.n>=10&&nc>=35){
+      preview('数字部分の読取候補：'+resultLabel(x),x);return !!manualCandidate;
+    }
+    if(views.price)return false;
+  }
+  await w.setParameters({tessedit_pageseg_mode:'7',tessedit_char_whitelist:'0123456789.,%'});
+  const full=(await w.recognize(views.full)).data;if(!current())return false;
+  // If the single-line full view is clear, avoid an unnecessary second OCR pass.
+  const fast=numericCandidate(full.text);
+  if(fast?.kind==='number'&&fast.n>=10&&Number(full.confidence)>=75&&!views.trim){
+    preview('数字専用OCR：'+resultLabel(fast),fast);return !!manualCandidate;
+  }
   // Compare the two views before presenting a stable candidate.
   let trim=null;
   if(views.trim){
-    await numericWorker.setParameters({tessedit_pageseg_mode:'7',tessedit_char_whitelist:'0123456789.,%'});
-    trim=(await numericWorker.recognize(views.trim)).data;
+    await w.setParameters({tessedit_pageseg_mode:'7',tessedit_char_whitelist:'0123456789.,%'});
+    trim=(await w.recognize(views.trim)).data;
   }
   if(!active||token!==session||epoch!==readEpoch)return false;
   return presentNumeric(full,trim);
- }catch(e){const w=numericWorker;numericWorker=null;numericPromise=null;try{await w?.terminate()}catch{}return false}
+ }catch(e){if(w===numericWorker){numericWorker=null;numericPromise=null;try{await w.terminate()}catch{}}return false}
 }
 function clearCandidate(){
  manualCandidate=null;candidateRetries=0;$('ocrPreview').disabled=true;$('candidateRow').hidden=true;
@@ -128,7 +153,7 @@ function getFrame(){
  // Match the visible object-fit:cover preview and its aqua scan frame.
  const scale=Math.max(r.width/vw,r.height/vh),visibleW=r.width/scale,visibleH=r.height/scale;
  const sx=(vw-visibleW)/2+visibleW*.08,sy=(vh-visibleH)/2+visibleH*.13,sw=visibleW*.84,sh=visibleH*.74;
- const quick=pass%3===0&&!!worker;
+ const quick=pass%3===0&&!!worker&&numericFailures===0;
  const factor=Math.min(1.8,(quick?760:1000)/sw,(quick?560:740)/sh);canvas.width=Math.max(1,Math.round(sw*factor));canvas.height=Math.max(1,Math.round(sh*factor));
  ctx.drawImage(video,sx,sy,sw,sh,0,0,canvas.width,canvas.height);return true;
 }
@@ -198,7 +223,7 @@ $('rejectCandidate').onclick=()=>{
  status('候補を取り消しました。枠を合わせ直してください');
 };
 function tryAutoCombined(x,confidence){
- if(x?.kind!=='combined')return false;
+ if(x?.kind!=='combined'||x.manualOnly)return false;
  const s=engine.state,sig=ScanCalc.signature(x);
  if(s.hasValue&&!s.pending||sig===locked||locked==='n:'+x.n||s.pending&&blockedPrice===x.n)return false;
  if(manualCandidate&&(manualCandidate.n!==x.n||manualCandidate.kind==='combined'&&ScanCalc.signature(manualCandidate)!==sig))return false;
@@ -213,19 +238,48 @@ function tryAutoCombined(x,confidence){
  feedback(r,x);$('ocrRaw').textContent='同時確定：'+resultLabel(x);
  return true;
 }
+function analyzeOCR(data){
+ const strict=ScanCalc.analyze(data.text),info=window.NumberView?.inspect?.(data);
+ // A clear textual price, or tax/discount ambiguity, keeps its existing meaning.
+ if(strict?.kind==='number'||strict?.kind==='combined')return strict;
+ if(strict?.kind==='ambiguous'&&!/複数の価格|金額が複数/.test(strict.reason||''))return strict;
+ const p=info?.candidate;
+ if(p){
+   // Recombine only a discount read on this same OCR frame, never a leftover sticker.
+   let d=strict?.kind==='discount'?strict.discount:null;
+   if(!d&&strict?.kind==='ambiguous'){
+      const synthetic=ScanCalc.analyze(String(data.text||'').replace(/(?:税込|価格|売価)?\s*[￥¥]?\d[\d,.]*\s*円(?!引|OFF|値引)/g,' '));
+      if(synthetic?.kind==='discount')d=synthetic.discount;
+   }
+   if(d)return {kind:'combined',n:p.n,discount:d,priceExplicit:!!p.explicit,manualOnly:strict?.kind==='ambiguous'};
+   return {kind:'number',n:p.n,geometry:true,wordConfidence:p.confidence};
+ }
+ if(info?.ambiguous)return {kind:'ambiguous',reason:'同じくらいの大きさの数字が複数あります'};
+ if(info?.blocked&&!strict)return {kind:'ambiguous',reason:'価格の数字を枠内に入れてください'};
+ return strict;
+}
 function onOCR(data,handSuggestion=null,deferUnlock=false){
- const parsed=ScanCalc.analyze(data.text),confidence=Number(data.confidence||0);
+ const strict=analyzeOCR(data),parsed=strict||ScanCalc.recoverPrice(data.text),confidence=Number(data.confidence||0);
  if(tryAutoCombined(parsed,confidence))return;
  // Keep a manual candidate fixed while briefly checking for a same-price combined label.
  if(manualCandidate)return;
  const raw=String(data.text||'').trim().replace(/\s+/g,' ').slice(0,65),x=contextual(parsed),sig=ScanCalc.signature(x);
  const display='読取文字：'+(raw||'―')+(raw?' ('+Math.round(confidence)+'%)':'');
  preview(display);
+ const state=engine.state;
+ if(x?.kind==='number'&&state.hasValue&&!state.pending){
+   status(resultLabel(x)+' を認識。追加は＋、新しい計算は計算欄からクリア');return;
+ }
+ if(x?.kind==='number'&&state.pending&&blockedPrice===x.n){
+   status('同じ価格です。一度カメラを離して再スキャンしてください');return;
+ }
  // Standalone OCR always remains user-confirmed. Combined labels are handled above.
  const handParsed=handSuggestion?.complete?contextual(ScanCalc.analyze(handSuggestion.text)):null,handSig=ScanCalc.signature(handParsed);
  const agreed=!!(sig&&handSig===sig&&handSuggestion.confidence>=.80);
  const conflict=!!(sig&&handSig&&handSig!==sig&&handSuggestion.high);
  const threshold=agreed?20:25;
+ if(x?.geometry&&Math.max(confidence,x.wordConfidence||0)>=12){preview('大きな数字の候補：'+resultLabel(x),x);return}
+ if(x?.recovered&&confidence>=12){preview('数字候補：'+resultLabel(x),x);return}
  if(!sig||confidence<threshold){
    stable='';hits=0;
    if(++empty>=2&&!deferUnlock){locked='';blockedPrice=null}
@@ -239,7 +293,10 @@ function onOCR(data,handSuggestion=null,deferUnlock=false){
  empty=0;
  if(x.kind!=='combined'){if(sig===stable)hits++;else{stable=sig;hits=1}}
  if(sig===locked)return;
- if(conflict){status('読み取り候補が異なります。表示を確認してください。','warn');preview('候補 '+resultLabel(x)+' をタップで採用',x);return}
+ if(conflict){
+   const preferred=x.kind==='number'&&handParsed?.kind==='number'&&handParsed.n>=10&&confidence<45?handParsed:x;
+   status('読み取り候補が異なります。表示を確認してください。','warn');preview('候補 '+resultLabel(preferred)+' をタップで採用',preferred);return
+ }
  const bareSmall=x.kind==='number'&&x.n<10&&!engine.state.hasValue;
  const required=(agreed||confidence>=55)?1:2;
  if(bareSmall&&!agreed){if(confidence>=55)preview('1桁の価格を確認',x);status('価格を確認してください');return}
@@ -254,29 +311,45 @@ async function scan(token){
  try{
     let handwritten=null;
     if(!worker){try{handwritten=window.HandRead?.read(canvas)||null}catch{}}
-    if(!worker&&handwritten?.complete&&handwritten.confidence>=.65){
+    if(!worker&&handwritten?.complete&&handwritten.high){
       const suggestion=ScanCalc.analyze(handwritten.text),sig=ScanCalc.signature(suggestion);
       if(sig&&sig!==locked)preview('手書き候補 '+resultLabel(suggestion)+' をタップで採用',suggestion);
     }
     if(!worker)return;
-    const epoch=readEpoch,mode=pass%3;let numericViews=null;
+    const epoch=readEpoch,mode=pass%3;
     if(manualCandidate)candidateRetries--;
-    if(numericFailures>=1&&numericWorker){try{numericViews=window.NumberView?.makeViews(canvas)}catch{}}
     let rawCanvas=canvas;
     if(mode!==0&&!manualCandidate){rawCanvas=document.createElement('canvas');rawCanvas.width=canvas.width;rawCanvas.height=canvas.height;rawCanvas.getContext('2d').drawImage(canvas,0,0)}
     enhanceFrame(mode);
-    await worker.setParameters({tessedit_pageseg_mode:mode===1?'6':'11',preserve_interword_spaces:'1'});
-    const {data}=await worker.recognize(canvas);
+    await worker.setParameters({tessedit_pageseg_mode:mode===1?'7':mode===2?(engine.state.hasValue&&!engine.state.pending?'8':'6'):'11',preserve_interword_spaces:'1',tessedit_char_whitelist:''});
+    const {data}=await worker.recognize(canvas,{}, {text:true,blocks:true});
     if(active&&token===session&&epoch===readEpoch){
-      const parsed=ScanCalc.analyze(data.text),sig=ScanCalc.signature(parsed),conf=Number(data.confidence||0);
-      // Run expensive handwritten preprocessing only if the full OCR did not give a useful candidate.
-      if(!manualCandidate&&(!sig||conf<45)){try{handwritten=window.HandRead?.read(rawCanvas)||null}catch{}}
-      pass++;onOCR(data,handwritten,!!numericViews);if(epoch!==readEpoch||manualCandidate)return;
-      if(!sig||conf<25){
+      const parsed=analyzeOCR(data),sig=ScanCalc.signature(parsed),conf=Number(data.confidence||0);
+      pass++;
+      // Use the general recognizer first. If a price cannot be extracted, retry the
+      // same frame with a numeric-only pass without waiting for another OCR engine.
+      const failed=!sig||conf<25;
+      const state=engine.state,needsPrice=!state.hasValue||!!state.pending;
+      const discountLike=/(?:[%％]|割|半|額|OFF|オフ|引き?|税抜|税別|本体価格)/i.test(String(data.text||'').normalize('NFKC'));
+      let views=null;
+      if(needsPrice&&!discountLike&&parsed?.kind!=='ambiguous'&&(!sig||conf<55)){
+        try{views=window.NumberView?.makeViews(rawCanvas,data)}catch{}
+        // When text OCR is uncertain, use the same isolated digits as a corroborating vote.
+        if(views?.price&&sig){try{handwritten=window.HandRead?.read(views.price)||null}catch{}}
+      }
+      onOCR(data,handwritten,failed);if(epoch!==readEpoch||manualCandidate)return;
+      if(failed&&needsPrice&&parsed?.kind!=='ambiguous'&&!discountLike){
         numericFailures++;
-        if(!numericWorker&&!numericPromise){status('数字専用OCRを準備中…');initNumeric()}
-        else if(numericWorker&&numericViews){const seen=await readNumeric(numericViews,token,epoch);if(active&&token===session&&epoch===readEpoch){if(seen)numericEmpty=0;else if(++numericEmpty>=2){locked='';blockedPrice=null}}}
-      }else {numericFailures=0;numericEmpty=0;}
+        if(!views){try{views=window.NumberView?.makeViews(rawCanvas,data)}catch{}}
+        if(views?.blocked){status('バーコードなどを除き、価格を枠に入れてください');return}
+        if(views&&await readNumeric(views,token,epoch)){numericEmpty=0;return}
+        if(!active||token!==session||epoch!==readEpoch)return;
+        if(numericFailures>=2&&!numericWorker&&!numericPromise)initNumeric();
+        try{handwritten=window.HandRead?.read(views?.price||rawCanvas)||null}catch{}
+        if(handwritten?.confidence>=.48){const candidate=ScanCalc.analyze(handwritten.text);if(candidate?.kind==='number'&&candidate.n>=10)preview('手書き候補：'+resultLabel(candidate),candidate)}
+        if(++numericEmpty>=2){locked='';blockedPrice=null}
+      }else if(!failed){numericFailures=0;numericEmpty=0}
+
     }
  }catch(e){
     if(active&&token===session){stopCamera('読み取りエラー。タップして再試行してください。');try{await worker?.terminate()}catch{}worker=null;workerPromise=null}

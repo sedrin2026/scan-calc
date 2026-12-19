@@ -2,14 +2,23 @@
 (function(){
 'use strict';
 const S=16,THRESH=.96;
-function classify(input){
- const m=window.HandModel;if(!m)return null;
- const hidden=new Float32Array(64);
- for(let j=0;j<64;j++){let z=m.b0[j];for(let i=0;i<256;i++)z+=input[i]*m.w0[i*64+j];hidden[j]=Math.max(0,z)}
+function predict(m,input){
+ if(!m)return null;
+ const n=m.hidden||m.b0.length,hidden=new Float32Array(n);
+ for(let j=0;j<n;j++){let z=m.b0[j];for(let i=0;i<256;i++)z+=input[i]*m.w0[i*n+j];hidden[j]=Math.max(0,z)}
  const out=new Float32Array(m.labels.length);let max=-Infinity,best=0;
- for(let j=0;j<out.length;j++){let z=m.b1[j];for(let i=0;i<64;i++)z+=hidden[i]*m.w1[i*out.length+j];out[j]=z;if(z>max){max=z;best=j}}
+ for(let j=0;j<out.length;j++){let z=m.b1[j];for(let i=0;i<n;i++)z+=hidden[i]*m.w1[i*out.length+j];out[j]=z;if(z>max){max=z;best=j}}
  let sum=0;for(let j=0;j<out.length;j++)sum+=Math.exp(out[j]-max);
  return {ch:m.labels[best],confidence:1/sum};
+}
+function classify(input){
+ const old=predict(window.HandModel,input),fresh=predict(window.HandStyleModel,input);
+ if(!old)return fresh;if(!fresh)return old;
+ if(old.ch===fresh.ch)return {ch:fresh.ch,confidence:Math.max(old.confidence,fresh.confidence)};
+ // Original symbol recognition is retained. Disagreement cannot be treated as a high-confidence match.
+ if((old.ch==='円'||old.ch==='%')&&old.confidence>=.85)return {...old,confidence:Math.min(.89,old.confidence)};
+ if(fresh.confidence<.72&&old.confidence>.90&&/^\d$/.test(old.ch))return {...old,confidence:Math.min(.89,old.confidence)};
+ return {...fresh,confidence:Math.min(.94,fresh.confidence)};
 }
 function glyphVector(labels,w,group){
  const x0=group.x0,x1=group.x1,y0=group.y0,y1=group.y1,bw=x1-x0+1,bh=y1-y0+1;
@@ -26,11 +35,11 @@ function classifyGroup(labels,w,group){
  const single=classify(glyphVector(labels,w,group));
  if(!single)return null;
  const bw=group.x1-group.x0+1,bh=group.y1-group.y0+1;
- if(single.ch!=='?'&&single.confidence>=.88||bw<bh*.54)return single;
+ if((single.ch!=='?'&&single.confidence>=.88&&bw<bh*1.13)||bw<bh*.54)return single;
  const ids=new Set(group.cs.map(c=>c.id)),proj=[];
  for(let xx=group.x0;xx<=group.x1;xx++){let n=0;for(let yy=group.y0;yy<=group.y1;yy++)if(ids.has(labels[yy*w+xx]))n++;proj.push(n)}
  const candidates=[];
- for(let i=Math.round(bw*.25);i<Math.round(bw*.76);i++)if(proj[i]<=bh*.17)candidates.push(i);
+ for(let i=Math.max(2,Math.round(bw*.15));i<Math.round(bw*.86);i++)if(proj[i]<=bh*.23)candidates.push(i);
  candidates.sort((a,b)=>proj[a]-proj[b]);let best=null;
  function sub(left,right){
    let y0=group.y1,y1=group.y0;
@@ -38,13 +47,29 @@ function classifyGroup(labels,w,group){
    if(y1<=y0)return null;
    return classify(glyphVector(labels,w,{x0:left,x1:right,y0,y1,cs:group.cs}));
  }
- for(const i of candidates.slice(0,7)){
+ const cuts=candidates.slice(0,10).sort((a,b)=>a-b);
+ for(const i of cuts){
+   if(i<bh*.20||bw-i<bh*.20)continue;
    const a=sub(group.x0,group.x0+i-1),b=sub(group.x0+i,group.x1);
    if(a&&b&&/^\d$/.test(a.ch)&&/^\d$/.test(b.ch)&&a.confidence>=.82&&b.confidence>=.82){
      const confidence=Math.min(a.confidence,b.confidence)*.96;
      if(!best||confidence>best.confidence)best={ch:a.ch+b.ch,confidence};
    }
  }
+ // Connected three-digit prices can have two valleys. Only split very wide groups,
+ // and only when each resulting glyph has reasonable shape and a confident digit.
+ if(bw>bh*1.75){
+   for(let i=0;i<cuts.length;i++)for(let j=i+1;j<cuts.length;j++){
+     const A=cuts[i],B=cuts[j],widths=[A,B-A,bw-B];
+     if(widths.some(w=>w<bh*.19||w>bh*1.08))continue;
+     const a=sub(group.x0,group.x0+A-1),b=sub(group.x0+A,group.x0+B-1),c=sub(group.x0+B,group.x1);
+     if([a,b,c].every(x=>x&&/^\d$/.test(x.ch)&&x.confidence>=.83)){
+       const confidence=Math.min(a.confidence,b.confidence,c.confidence)*.94;
+       if(!best||confidence>best.confidence)best={ch:a.ch+b.ch+c.ch,confidence};
+     }
+   }
+ }
+ if(bw>bh*1.18&&best)return best;
  return best&&best.confidence>single.confidence-.12?best:single;
 }
 function merge(g,c){g.x0=Math.min(g.x0,c.x0);g.x1=Math.max(g.x1,c.x1);g.y0=Math.min(g.y0,c.y0);g.y1=Math.max(g.y1,c.y1);g.cs.push(c)}
@@ -93,7 +118,7 @@ function read(canvas){
   for(const group of groups){
    if(group.y1-group.y0+1<hs*.25&&group.x1-group.x0+1<hs*.16)return null;
    const bw=group.x1-group.x0+1,bh=group.y1-group.y0+1;
-   if(bw>bh*1.85)return null;
+   if(bw>bh*2.85)return null;
    const hit=classifyGroup(labels,w,group);if(!hit)return null;
    str+=hit.ch;confidence=Math.min(confidence,hit.confidence);
   }
