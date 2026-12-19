@@ -6,8 +6,15 @@ const val=s=>Number(s.replace(/,/g,''));
 const valid=n=>Number.isFinite(n)&&Math.abs(n)<=1e12;
 const round=n=>Number(n.toPrecision(13));
 function normal(s){return String(s||'').normalize('NFKC').replace(/[−‐–—]/g,'-').replace(/¥/g,'￥').replace(/(?<=\d)[ \t]+(?=\d)/g,'|').replace(/[ \t]/g,'').replace(/税込み|税込価格/g,'税込').replace(/税抜き/g,'税抜').replace(/(?:パーセント|パーセン卜)/gi,'%').replace(/％/g,'%').replace(/\r/g,'').trim()}
+function repairNumerals(s){
+ return s.replace(/(^|[^0-9A-Za-z])([0-9IlOoO]+)(?=(?:円|%|割|$))/g,(all,lead,token)=>{
+   if(!/[0-9]/.test(token)||!/[IlOoO]/.test(token))return all;
+   if(token.length>8)return all;
+   return lead+token.replace(/[Il]/g,'1').replace(/[Oo]/g,'0');
+ });
+}
 function analyze(input){
- const s=normal(input),flat=s.replace(/(税込|￥)\n+/g,'$1').replace(/\n+(?=円|%|引き?|OFF)/gi,'').replace(/\n+/g,'|');if(!s)return null;
+ const s=repairNumerals(normal(input)),flat=s.replace(/(税込|￥)\n+/g,'$1').replace(/\n+(?=円|%|引き?|OFF)/gi,'').replace(/\n+/g,'|');if(!s)return null;
  const discounts=[];
  function d(type,n){if(valid(n)&&n>=0&&(type!=='percent'||n<=100))discounts.push({type,n})}
  for(const m of flat.matchAll(new RegExp('('+num+')%(?:引き?|OFF|割引)','gi')))d('percent',val(m[1]));

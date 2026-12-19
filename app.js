@@ -1,7 +1,7 @@
 'use strict';
 const $=id=>document.getElementById(id),engine=ScanCalc.create(),video=$('video'),scanner=$('scanner'),canvas=document.createElement('canvas'),ctx=canvas.getContext('2d',{willReadFrequently:true});
 const OCR_URL='https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/tesseract.min.js', WORKER_URL='https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/worker.min.js', CORE_URL='https://cdn.jsdelivr.net/npm/tesseract.js-core@5.1.1';
-let stream=null,worker=null,workerPromise=null,scriptPromise=null,active=false,session=0,timer=0,busy=false,stable='',hits=0,empty=0,locked='',lastPrice=null,blockedPrice=null,pass=0;
+let stream=null,worker=null,workerPromise=null,scriptPromise=null,active=false,session=0,timer=0,busy=false,stable='',hits=0,empty=0,locked='',lastPrice=null,blockedPrice=null,pass=0,manualCandidate=null,readEpoch=0;
 function status(t,type=''){const e=$('status');e.textContent=t;e.className='status '+type}
 function render(){
  const s=engine.state,n=s.total,shown=n===null?'0':n.toLocaleString('ja-JP',{maximumFractionDigits:10,useGrouping:true});
@@ -30,7 +30,7 @@ function initWorker(){
    await fetchScript();
    const w=await Tesseract.createWorker(['jpn','eng'],1,{
       workerPath:WORKER_URL,corePath:CORE_URL,
-      logger:m=>{if(active&&!worker&&m.status){const n=Math.round((m.progress||0)*100);status('文字認識を準備中… '+n+'%')}},
+      logger:m=>{if(active&&!worker&&m.status&&$('scanOk').hidden&&!manualCandidate){const n=Math.round((m.progress||0)*100);status('文字認識を準備中… '+n+'%')}},
       errorHandler:e=>console.warn('OCR error',e)
    });
    try{await w.setParameters({tessedit_pageseg_mode:'11',preserve_interword_spaces:'1'});}catch(e){await w.terminate();throw e}
@@ -38,7 +38,7 @@ function initWorker(){
  })().catch(e=>{workerPromise=null;throw e});
  return workerPromise;
 }
-function resetDetection(){stable='';hits=0;empty=0}
+function resetDetection(){++readEpoch;stable='';hits=0;empty=0;manualCandidate=null;$('ocrPreview').disabled=true;$('ocrPreview').classList.remove('candidate')}
 function stopCamera(message='スキャン停止中。タップで再開できます。'){
  active=false;++session;clearTimeout(timer);if(stream){stream.getTracks().forEach(t=>t.stop());stream=null}video.srcObject=null;scanner.classList.remove('active','success');$('scanOk').hidden=true;$('cover').hidden=false;$('live').hidden=true;resetDetection();status(message);
 }
@@ -52,9 +52,10 @@ async function startCamera(){
    if(!active||token!==session){s.getTracks().forEach(t=>t.stop());return}stream=s;video.srcObject=s;await video.play();
    if(!active||token!==session)return;
    status('文字認識を準備中… 初回は通信が必要です');
-   await initWorker();if(!active||token!==session)return;
-   status('枠内に数字または割引シールを入れてください');
    schedule(token,100);
+   try{await initWorker()}catch(e){if(active&&token===session){if(window.HandRead){status('通常OCRを準備できません。数字の簡易認識で続行します。','warn');return}throw e}}
+   if(!active||token!==session)return;
+   if($('scanOk').hidden)status('枠内に数字または割引シールを入れてください');
  }catch(e){
    if(token!==session)return;stopCamera(e.name==='NotAllowedError'?'カメラの許可がありません。ブラウザ設定を確認してください。':'認識を開始できません。通信・カメラを確認し再試行してください。');
    $('status').classList.add('warn');
@@ -85,23 +86,11 @@ function enhanceFrame(mode){
  ctx.putImageData(img,0,0);
 }
 function schedule(token,delay=300){clearTimeout(timer);timer=setTimeout(()=>scan(token),delay)}
-function onOCR(data){
- const raw=String(data.text||'').trim().replace(/\s+/g,' ').slice(0,65),x=ScanCalc.analyze(data.text),confidence=Number(data.confidence||0),sig=ScanCalc.signature(x);
- $('ocrPreview').textContent='読取文字：'+(raw||'―')+(raw?' ('+Math.round(confidence)+'%)':'');
- if(!sig||confidence<42){
-   stable='';hits=0;
-   if(++empty>=2){locked='';blockedPrice=null}
-   if(x?.kind==='ambiguous'&&confidence>=42)status(x.reason,'warn');
-   else if(empty>=2&&$('scanOk').hidden)status('読み取り中…枠に文字を大きく入れてください');
-   return;
- }
- empty=0;
- if(sig===stable)hits++;else{stable=sig;hits=1}
- if(sig===locked)return;
- if(hits<2){status('認識候補：'+resultLabel(x)+'（確認中）');return;}
- locked=sig;
- const s=engine.state;
- // When the price was already recognized, a combined label with the same price adds only the discount.
+function preview(text,candidate=null){
+ const e=$('ocrPreview');manualCandidate=candidate;e.textContent=text;e.disabled=!candidate;e.classList.toggle('candidate',!!candidate);
+}
+function submitCandidate(x,sig){
+ locked=sig;const s=engine.state;
  let candidate=x;
  if(x.kind==='combined'&&s.pending&&blockedPrice===x.n){status('次の商品へカメラを移してください','warn');return}
  if(x.kind==='number'&&s.pending&&blockedPrice===x.n){status('同じ価格です。いったんカメラを離してください','warn');return}
@@ -109,21 +98,61 @@ function onOCR(data){
  if(x.kind==='number'&&s.pending&&blockedPrice!==x.n)blockedPrice=null;
  const r=engine.accept(candidate);
  if(r.ok&&(candidate.kind==='number'||candidate.kind==='combined')){lastPrice=candidate.n;blockedPrice=null}
- feedback(r,candidate);
+ feedback(r,candidate);preview((r.ok?'読取確定：':'未適用：')+resultLabel(candidate));
+}
+$('ocrPreview').onclick=()=>{
+ const x=manualCandidate;if(!x)return;const sig=ScanCalc.signature(x);if(!sig)return;
+ if(sig===locked){preview('この内容は確認済みです');return}
+ ++readEpoch;submitCandidate(x,sig);
+};
+function onOCR(data,handSuggestion=null){
+ const raw=String(data.text||'').trim().replace(/\s+/g,' ').slice(0,65),x=ScanCalc.analyze(data.text),confidence=Number(data.confidence||0),sig=ScanCalc.signature(x);
+ const display='読取文字：'+(raw||'―')+(raw?' ('+Math.round(confidence)+'%)':'');
+ preview(display);
+ // Normal OCR: high confidence confirms immediately; uncertain candidates need two matches.
+ // The independent handwritten-digit model always requires two distinct frames.
+ const handParsed=handSuggestion?.complete?ScanCalc.analyze(handSuggestion.text):null,handSig=ScanCalc.signature(handParsed);
+ const agreed=!!(sig&&handSig===sig&&handSuggestion.confidence>=.80);
+ const conflict=!!(sig&&handSig&&handSig!==sig&&handSuggestion.high);
+ const threshold=agreed?20:25;
+ if(!sig||confidence<threshold){
+   stable='';hits=0;
+   if(++empty>=2){locked='';blockedPrice=null}
+   if(x?.kind==='ambiguous'&&confidence>=25)status(x.reason,'warn');
+   else if(empty>=2&&$('scanOk').hidden)status('読み取り中…枠に文字を大きく入れてください');
+   const fallback=handSuggestion&&handSuggestion.confidence>=.48?ScanCalc.analyze(handSuggestion.text):null;
+   if(sig&&confidence>=12&&sig!==locked)preview('候補 '+resultLabel(x)+' をタップで採用',x);
+   else if(ScanCalc.signature(fallback)&&ScanCalc.signature(fallback)!==locked)preview('手書き候補 '+resultLabel(fallback)+' をタップで採用',fallback);
+   return;
+ }
+ empty=0;
+ if(sig===stable)hits++;else{stable=sig;hits=1}
+ if(sig===locked)return;
+ if(conflict){status('読み取り候補が異なります。表示を確認してください。','warn');preview('候補 '+resultLabel(x)+' をタップで採用',x);return}
+ const required=(agreed||confidence>=55)?1:2;
+ if(hits<required){status('認識候補：'+resultLabel(x));preview('候補 '+resultLabel(x)+' をタップで採用',x);return}
+ submitCandidate(x,sig);
 }
 async function scan(token){
  if(!active||token!==session||document.hidden)return;
- if(busy||!worker||!getFrame()){schedule(token,350);return}
+ if(busy||!getFrame()){schedule(token,350);return}
  busy=true;
  try{
-    const mode=pass%3;enhanceFrame(mode);
+    let handwritten=null;
+    try{handwritten=window.HandRead?.read(canvas)||null}catch{}
+    if(handwritten?.complete&&handwritten.confidence>=.65){
+      const suggestion=ScanCalc.analyze(handwritten.text),sig=ScanCalc.signature(suggestion);
+      if(sig&&sig!==locked)preview('手書き候補 '+resultLabel(suggestion)+' をタップで採用',suggestion);
+    }
+    if(!worker)return;
+    const epoch=readEpoch,mode=pass%3;enhanceFrame(mode);
     await worker.setParameters({tessedit_pageseg_mode:mode===1?'6':'11',preserve_interword_spaces:'1'});
     const {data}=await worker.recognize(canvas);
-    if(active&&token===session){onOCR(data);if(hits!==1||stable===locked)pass++;}
+    if(active&&token===session&&epoch===readEpoch){onOCR(data,handwritten);if(hits!==1||stable===locked)pass++;}
  }catch(e){
     if(active&&token===session){stopCamera('読み取りエラー。タップして再試行してください。');try{await worker?.terminate()}catch{}worker=null;workerPromise=null}
  }finally{
-   busy=false;if(active&&token===session)schedule(token,250);
+   busy=false;if(active&&token===session)schedule(token,110);
  }
 }
 scanner.onclick=()=>active?stopCamera():startCamera();
