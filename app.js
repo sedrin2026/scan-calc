@@ -1,7 +1,7 @@
 'use strict';
 const $=id=>document.getElementById(id),engine=ScanCalc.create(),video=$('video'),scanner=$('scanner'),canvas=document.createElement('canvas'),ctx=canvas.getContext('2d',{willReadFrequently:true});
 const OCR_URL='https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/tesseract.min.js', WORKER_URL='https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/worker.min.js', CORE_URL='https://cdn.jsdelivr.net/npm/tesseract.js-core@5.1.1';
-let stream=null,worker=null,workerPromise=null,scriptPromise=null,active=false,session=0,timer=0,busy=false,stable='',hits=0,empty=0,locked='',lastPrice=null,blockedPrice=null,pass=0,manualCandidate=null,readEpoch=0;
+let stream=null,worker=null,workerPromise=null,scriptPromise=null,active=false,session=0,timer=0,busy=false,stable='',hits=0,empty=0,locked='',lastPrice=null,blockedPrice=null,pass=0,manualCandidate=null,readEpoch=0,numericWorker=null,numericPromise=null,numericFailures=0,numericEmpty=0,numericTimer=0;
 function status(t,type=''){const e=$('status');e.textContent=t;e.className='status '+type}
 function render(){
  const s=engine.state,n=s.total,shown=n===null?'0':n.toLocaleString('ja-JP',{maximumFractionDigits:10,useGrouping:true});
@@ -28,7 +28,7 @@ function initWorker(){
  if(worker)return Promise.resolve(worker);
  if(!workerPromise)workerPromise=(async()=>{
    await fetchScript();
-   const w=await Tesseract.createWorker(['jpn','eng'],1,{
+   const w=await Tesseract.createWorker(['eng','jpn'],1,{
       workerPath:WORKER_URL,corePath:CORE_URL,
       logger:m=>{if(active&&!worker&&m.status&&$('scanOk').hidden&&!manualCandidate){const n=Math.round((m.progress||0)*100);status('文字認識を準備中… '+n+'%')}},
       errorHandler:e=>console.warn('OCR error',e)
@@ -38,14 +38,63 @@ function initWorker(){
  })().catch(e=>{workerPromise=null;throw e});
  return workerPromise;
 }
+function initNumeric(){
+ if(numericWorker)return Promise.resolve(numericWorker);
+ if(!numericPromise)numericPromise=(async()=>{
+   await fetchScript();
+   const w=await Tesseract.createWorker('eng',1,{workerPath:WORKER_URL,corePath:CORE_URL,errorHandler:e=>console.warn('numeric OCR error',e)});
+   try{await w.setParameters({tessedit_char_whitelist:'0123456789.,%',tessedit_pageseg_mode:'8'});}catch(e){await w.terminate();throw e}
+   numericWorker=w;if(!active)idleNumeric();return w;
+ })().catch(()=>{numericPromise=null;return null});
+ return numericPromise;
+}
+function idleNumeric(){
+ clearTimeout(numericTimer);
+ numericTimer=setTimeout(async()=>{if(active||busy)return;const w=numericWorker;numericWorker=null;numericPromise=null;try{await w?.terminate()}catch{}},3000);
+}
+function numericCandidate(text){
+ const raw=String(text||'').normalize('NFKC').replace(/\s+/g,'').trim();
+ if(!/^(?:\d{1,3}(?:,\d{3})+|\d{1,8})(?:\.\d{1,3})?%?$/.test(raw))return null;
+ return ScanCalc.analyze(raw);
+}
+function presentNumeric(full,trim){
+ const a=numericCandidate(full?.text),b=trim?numericCandidate(trim.text):null,sa=ScanCalc.signature(a),sb=ScanCalc.signature(b);
+ if(sa&&sa===sb&&a.kind==='number'&&b.kind==='number'&&Number(trim.confidence)>=45){
+   if(sa!==locked){status('数字専用OCR：2つの読み取りが一致','good');submitCandidate(a,sa)}
+   return true;
+ }
+ // Restricted OCR can mistake a unit for a digit or ignore a character. Never auto-confirm the uncorroborated value.
+ const best=b&&Number(trim.confidence)>=35?b:a;
+ const sig=ScanCalc.signature(best);
+ if(sig){if(sig!==locked){status('数字を読み取りました。候補を確認してください。');preview('数字候補 '+resultLabel(best)+' をタップで採用',best)}return true}
+ return false;
+}
+async function readNumeric(views,token,epoch){
+ if(!numericWorker||!views)return false;
+ try{
+  await numericWorker.setParameters({tessedit_pageseg_mode:'8',tessedit_char_whitelist:'0123456789.,%'});
+  const full=(await numericWorker.recognize(views.full)).data;if(!active||token!==session||epoch!==readEpoch)return false;
+  // Put the full candidate on screen immediately; the trimmed view may then confirm it.
+  const a=numericCandidate(full.text),sig=ScanCalc.signature(a);
+  if(sig&&sig!==locked)preview('数字候補 '+resultLabel(a)+' をタップで採用',a);
+  let trim=null;
+  if(views.trim){
+    await numericWorker.setParameters({tessedit_pageseg_mode:'7',tessedit_char_whitelist:'0123456789.,%'});
+    trim=(await numericWorker.recognize(views.trim)).data;
+  }
+  if(!active||token!==session||epoch!==readEpoch)return false;
+  return presentNumeric(full,trim);
+ }catch(e){const w=numericWorker;numericWorker=null;numericPromise=null;try{await w?.terminate()}catch{}return false}
+}
 function resetDetection(){++readEpoch;stable='';hits=0;empty=0;manualCandidate=null;$('ocrPreview').disabled=true;$('ocrPreview').classList.remove('candidate')}
 function stopCamera(message='スキャン停止中。タップで再開できます。'){
+ idleNumeric();
  active=false;++session;clearTimeout(timer);if(stream){stream.getTracks().forEach(t=>t.stop());stream=null}video.srcObject=null;scanner.classList.remove('active','success');$('scanOk').hidden=true;$('cover').hidden=false;$('live').hidden=true;resetDetection();status(message);
 }
 async function startCamera(){
  if(active)return;
  if(!navigator.mediaDevices?.getUserMedia){status('HTTPSの公開URLで開いてください。手動入力も利用できます。','warn');return}
- active=true;clearScanBadge();$('ocrPreview').textContent='読取文字：―';const token=++session;status('カメラの使用を許可してください');
+ active=true;clearTimeout(numericTimer);numericFailures=0;clearScanBadge();$('ocrPreview').textContent='読取文字：―';const token=++session;status('カメラの使用を許可してください');
  $('cover').hidden=true;scanner.classList.add('active');$('live').hidden=false;
  try{
    const s=await navigator.mediaDevices.getUserMedia({audio:false,video:{facingMode:{ideal:'environment'},width:{ideal:1280},height:{ideal:720}}});
@@ -98,14 +147,14 @@ function submitCandidate(x,sig){
  if(x.kind==='number'&&s.pending&&blockedPrice!==x.n)blockedPrice=null;
  const r=engine.accept(candidate);
  if(r.ok&&(candidate.kind==='number'||candidate.kind==='combined')){lastPrice=candidate.n;blockedPrice=null}
- feedback(r,candidate);preview((r.ok?'読取確定：':'未適用：')+resultLabel(candidate));
+ feedback(r,candidate);if(!r.ok&&!s.pending&&s.total!==null&&(candidate.kind==='number'||candidate.kind==='combined')){status(resultLabel(candidate)+' を認識。＋などの演算キー、またはクリア','warn');}preview((r.ok?'読取確定：':'未適用：')+resultLabel(candidate));
 }
 $('ocrPreview').onclick=()=>{
  const x=manualCandidate;if(!x)return;const sig=ScanCalc.signature(x);if(!sig)return;
  if(sig===locked){preview('この内容は確認済みです');return}
  ++readEpoch;submitCandidate(x,sig);
 };
-function onOCR(data,handSuggestion=null){
+function onOCR(data,handSuggestion=null,deferUnlock=false){
  const raw=String(data.text||'').trim().replace(/\s+/g,' ').slice(0,65),x=ScanCalc.analyze(data.text),confidence=Number(data.confidence||0),sig=ScanCalc.signature(x);
  const display='読取文字：'+(raw||'―')+(raw?' ('+Math.round(confidence)+'%)':'');
  preview(display);
@@ -117,7 +166,7 @@ function onOCR(data,handSuggestion=null){
  const threshold=agreed?20:25;
  if(!sig||confidence<threshold){
    stable='';hits=0;
-   if(++empty>=2){locked='';blockedPrice=null}
+   if(++empty>=2&&!deferUnlock){locked='';blockedPrice=null}
    if(x?.kind==='ambiguous'&&confidence>=25)status(x.reason,'warn');
    else if(empty>=2&&$('scanOk').hidden)status('読み取り中…枠に文字を大きく入れてください');
    const fallback=handSuggestion&&handSuggestion.confidence>=.48?ScanCalc.analyze(handSuggestion.text):null;
@@ -145,10 +194,20 @@ async function scan(token){
       if(sig&&sig!==locked)preview('手書き候補 '+resultLabel(suggestion)+' をタップで採用',suggestion);
     }
     if(!worker)return;
-    const epoch=readEpoch,mode=pass%3;enhanceFrame(mode);
+    const epoch=readEpoch,mode=pass%3;let numericViews=null;
+    if(numericFailures>=1&&numericWorker){try{numericViews=window.NumberView?.makeViews(canvas)}catch{}}
+    enhanceFrame(mode);
     await worker.setParameters({tessedit_pageseg_mode:mode===1?'6':'11',preserve_interword_spaces:'1'});
     const {data}=await worker.recognize(canvas);
-    if(active&&token===session&&epoch===readEpoch){onOCR(data,handwritten);if(hits!==1||stable===locked)pass++;}
+    if(active&&token===session&&epoch===readEpoch){
+      onOCR(data,handwritten,!!numericViews);if(hits!==1||stable===locked)pass++;
+      const parsed=ScanCalc.analyze(data.text),sig=ScanCalc.signature(parsed),conf=Number(data.confidence||0);
+      if(!sig||conf<25){
+        numericFailures++;
+        if(!numericWorker&&!numericPromise){status('数字専用OCRを準備中…');initNumeric()}
+        else if(numericWorker&&numericViews){const seen=await readNumeric(numericViews,token,epoch);if(active&&token===session&&epoch===readEpoch){if(seen)numericEmpty=0;else if(++numericEmpty>=2){locked='';blockedPrice=null}}}
+      }else {numericFailures=0;numericEmpty=0;}
+    }
  }catch(e){
     if(active&&token===session){stopCamera('読み取りエラー。タップして再試行してください。');try{await worker?.terminate()}catch{}worker=null;workerPromise=null}
  }finally{
