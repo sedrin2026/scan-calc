@@ -1,0 +1,12 @@
+<!doctype html><html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><meta name="theme-color" content="#03141e"><title>SCAN CALC</title><link rel="manifest" href="manifest.webmanifest"><link rel="icon" href="icon-192.png"><link rel="stylesheet" href="style.css?v=1"></head><body>
+<main class="shell">
+<header><h1>SCAN CALC</h1></header>
+<button class="scanner" id="scanner" type="button" aria-label="スキャン開始・停止"><video id="video" autoplay muted playsinline></video><span class="scan-grid"></span><span class="focus" id="focus"><i></i><i></i><i></i><i></i></span><span class="scanline"></span><span class="scan-cover" id="cover"><span class="scan-icon" aria-hidden="true">⌖</span><strong>タップしてスキャン</strong><small>値札や割引シールにかざす</small></span><span class="livebadge" id="live" hidden><b></b> LIVE <span>タップで停止</span></span></button>
+<div class="status" id="status" role="status">カメラ利用が許可された場所でお使いください</div>
+<button id="display" class="display" type="button" aria-label="計算結果・手動入力・クリア"><span id="formula"> </span><span class="answer"><span id="result">0</span><small id="unit">円</small></span><span id="hint">タップで手動入力・取消</span></button>
+<section class="keys" aria-label="演算キー"><button data-key="+">＋</button><button data-key="-">−</button><button data-key="×">×</button><button data-key="÷">÷</button><button data-key="%">％</button><button data-key="=" class="equal">＝</button></section>
+<footer>V1 <span id="connection"></span></footer>
+</main>
+<dialog id="entry"><form method="dialog"><h2>手動入力・計算の修正</h2><label for="manual">数字（カメラは停止中）</label><input id="manual" type="text" inputmode="decimal" autocomplete="off" placeholder="例：198" maxlength="18"><p id="entryStatus" role="status"></p><div class="dialogkeys"><button type="button" id="manualApply">数字を入力</button><button type="button" id="undo">1つ前に戻す</button><button type="button" id="clear">クリア</button><button value="close">閉じる</button></div></form></dialog>
+<script src="calc.js?v=1"></script><script src="app.js?v=1"></script>
+</body></html>
