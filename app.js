@@ -81,24 +81,26 @@ function presentNumeric(full,trim){
 async function readNumeric(views,token,epoch){
  const w=numericWorker||worker;if(!w||!views||views.blocked)return false;
  const current=()=>active&&token===session&&epoch===readEpoch&&!manualCandidate;
+ const countOK=x=>!views.glyphCount||x?.kind==='number'&&Number.isInteger(x.n)&&String(x.n).length===views.glyphCount;
  try{
   if(views.price){
     // The expanded local model is fast on isolated glyphs. Offer only a strong
     // digit candidate, never calculate until the user confirms it.
     let hand=null;try{hand=window.HandRead?.read(views.price)||null}catch{}
     const hx=hand?.complete?ScanCalc.analyze(hand.text):null;
-    if(hx?.kind==='number'&&hx.n>=10&&hand.high){
+    if(hx?.kind==='number'&&hx.n>=10&&countOK(hx)&&(hand.high||views.glyphCount&&hand.confidence>=.88)){
       preview('手書き数字候補：'+resultLabel(hx),hx);if(manualCandidate)return true;
     }
     await w.setParameters({tessedit_pageseg_mode:numericFailures%2===1?'8':'13',tessedit_char_whitelist:'0123456789.,%'});
     const focused=(await w.recognize(views.price)).data;if(!current())return false;
     const x=numericCandidate(focused.text),nc=Number(focused.confidence);
-    if(hx?.kind==='number'&&hx.n>=10&&hand.confidence>=.82&&(!x||nc<45)){
+    if(hx?.kind==='number'&&hx.n>=10&&countOK(hx)&&hand.confidence>=.70&&(!x||!countOK(x)||nc<45)){
       preview('手書き数字候補：'+resultLabel(hx),hx);if(manualCandidate)return true;
     }
-    if(x?.kind==='number'&&x.n>=10&&nc>=35){
+    if(x?.kind==='number'&&x.n>=10&&countOK(x)&&nc>=35){
       preview('数字部分の読取候補：'+resultLabel(x),x);return !!manualCandidate;
     }
+    if(views.glyphCount){status('数字の桁数を再確認しています。少しだけ枠を合わせてください');return false}
     if(views.price)return false;
   }
   await w.setParameters({tessedit_pageseg_mode:'7',tessedit_char_whitelist:'0123456789.,%'});
@@ -328,16 +330,24 @@ async function scan(token){
       pass++;
       // Use the general recognizer first. If a price cannot be extracted, retry the
       // same frame with a numeric-only pass without waiting for another OCR engine.
-      const failed=!sig||conf<25;
+      let failed=!sig||conf<25;
       const state=engine.state,needsPrice=!state.hasValue||!!state.pending;
       const discountLike=/(?:[%％]|割|半|額|OFF|オフ|引き?|税抜|税別|本体価格)/i.test(String(data.text||'').normalize('NFKC'));
       let views=null;
-      if(needsPrice&&!discountLike&&parsed?.kind!=='ambiguous'&&(!sig||conf<55)){
+      if(needsPrice&&!discountLike&&parsed?.kind!=='ambiguous'&&!manualCandidate&&(!sig||conf<75)){
         try{views=window.NumberView?.makeViews(rawCanvas,data)}catch{}
         // When text OCR is uncertain, use the same isolated digits as a corroborating vote.
         if(views?.price&&sig){try{handwritten=window.HandRead?.read(views.price)||null}catch{}}
       }
-      onOCR(data,handwritten,failed);if(epoch!==readEpoch||manualCandidate)return;
+      const handwrittenPrice=handwritten?.complete?ScanCalc.analyze(handwritten.text):null;
+      if(views?.glyphCount&&parsed?.kind==='number'&&handwrittenPrice?.kind==='number'&&handwrittenPrice.n>=10&&String(handwrittenPrice.n).length===views.glyphCount&&handwritten.confidence>=.88&&conf<75&&handwrittenPrice.n!==parsed.n){
+        preview('桁ごとの手書き数字候補：'+resultLabel(handwrittenPrice),handwrittenPrice);
+        if(manualCandidate)return;
+      }
+      const digitMismatch=!!(views?.glyphCount&&parsed?.kind==='number'&&Number.isInteger(parsed.n)&&String(parsed.n).length!==views.glyphCount);
+      if(digitMismatch){failed=true;status('数字の桁数を再確認しています')}
+      else onOCR(data,handwritten,failed);
+      if(epoch!==readEpoch||manualCandidate)return;
       if(failed&&needsPrice&&parsed?.kind!=='ambiguous'&&!discountLike){
         numericFailures++;
         if(!views){try{views=window.NumberView?.makeViews(rawCanvas,data)}catch{}}
@@ -346,7 +356,7 @@ async function scan(token){
         if(!active||token!==session||epoch!==readEpoch)return;
         if(numericFailures>=2&&!numericWorker&&!numericPromise)initNumeric();
         try{handwritten=window.HandRead?.read(views?.price||rawCanvas)||null}catch{}
-        if(handwritten?.confidence>=.48){const candidate=ScanCalc.analyze(handwritten.text);if(candidate?.kind==='number'&&candidate.n>=10)preview('手書き候補：'+resultLabel(candidate),candidate)}
+        if(handwritten?.confidence>=.48){const candidate=ScanCalc.analyze(handwritten.text);if(candidate?.kind==='number'&&candidate.n>=10&&(!views?.glyphCount||String(candidate.n).length===views.glyphCount))preview('手書き候補：'+resultLabel(candidate),candidate)}
         if(++numericEmpty>=2){locked='';blockedPrice=null}
       }else if(!failed){numericFailures=0;numericEmpty=0}
 

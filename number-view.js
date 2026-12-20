@@ -106,6 +106,36 @@ function largeRegion(gray,w,h,lo,hi){
  if(!a||b&&a.h<b.h*1.40||a.h<15||(!barcode&&!comps.some(c=>c.h<a.h*.60)))return {box:null,barcode};
  return {box:{x0:a.x0/scale,y0:a.y0/scale,x1:(a.x1+1)/scale,y1:(a.y1+1)/scale},barcode};
 }
+function digitBand(groups,topByCol,bottomByCol,h){
+ const stats=groups.map(g=>{
+   let y0=h,y1=-1;
+   for(let x=g.start;x<=g.end;x++){y0=Math.min(y0,topByCol[x]);y1=Math.max(y1,bottomByCol[x])}
+   return {...g,y0,y1,height:y1-y0+1,width:g.end-g.start+1};
+ });
+ if(stats.length<3||stats.length>16)return null;
+ const max=Math.max(...stats.map(g=>g.height)),runs=[];let run=[];
+ const plausible=g=>g.height>=max*.78&&g.width/g.height>=.15&&g.width/g.height<=.82;
+ function flush(){
+   if(run.length>=2&&run.length<=8){
+     const a=run[0],b=run.at(-1),i=stats.indexOf(a),j=stats.indexOf(b);
+     const before=stats[i-1],after=stats[j+1];
+     // A wider leading label (e.g. tax-inclusive) or wider/shorter final unit
+     // separates the numeric run. Do not silently trim an ordinary digit.
+     const lead=before&&before.width/before.height>1.45;
+     const tail=after&&after.width/after.height>.85&&after.height<max*.85;
+     if((lead||tail)&&(!before||lead)&&(!after||tail)){
+       runs.push({x0:a.start,x1:b.end+1,y0:Math.min(...run.map(g=>g.y0)),y1:Math.max(...run.map(g=>g.y1))+1,count:run.length});
+     }
+   }
+   run=[];
+ }
+ for(const g of stats){
+   if(!plausible(g)){flush();continue}
+   if(run.length&&g.start-run.at(-1).end>max*.55)flush();run.push(g);
+ }
+ flush();
+ return runs.length===1?runs[0]:null;
+}
 function makeViews(source,data){
 
  const w=source.width,h=source.height;if(w<40||h<30)return null;
@@ -124,9 +154,14 @@ function makeViews(source,data){
  for(let x=0;x<w;x++)if(col[x]>=minInk){let g=groups.at(-1);if(g&&x-g.end<=gap+1)g.end=x;else groups.push({start:x,end:x})}
  const gs=groups.filter(g=>g.end-g.start>=Math.max(3,w*.008));
  let top=row.findIndex(v=>v>=Math.max(3,w*.012)),bot=-1;for(let y=h-1;y>=0;y--)if(row[y]>=Math.max(3,w*.012)){bot=y;break}
- let price=null,box=priceBox(data,w,h),barcode=false;
+ let price=null,box=priceBox(data,w,h),barcode=false,glyphCount=0;
  const info=inspect(data);
- if(box)price=paddedCrop(full,box);
+ // Prefer a visually complete digit band over an OCR word box that may omit a digit.
+ const band=!info.ambiguous?digitBand(gs,topByCol,bottomByCol,h):null;
+ if(band&&(!box||String(info.candidate?.n).replace(/\D/g,'').length<=band.count&&(band.x0<=box.x1&&band.x1>=box.x0&&band.y0<=box.y1&&band.y1>=box.y0))){
+   price=paddedCrop(full,band);if(price)glyphCount=band.count;
+ }
+ if(!price&&box)price=paddedCrop(full,box);
  if(!price&&!info.ambiguous){
    const region=largeRegion(gray,w,h,lo,hi);barcode=region.barcode;
    if(region.box)price=paddedCrop(full,region.box);
@@ -142,13 +177,13 @@ function makeViews(source,data){
       price=paddedCrop(full,{x0:tall[0].start,x1:tall.at(-1).end+1,y0:Math.min(...tall.map(g=>g.y0)),y1:Math.max(...tall.map(g=>g.y1))+1});
    }
  }
- if(gs.length<2||gs.length>9||top<0||bot<=top)return{full,trim:null,price};
+ if(gs.length<2||gs.length>9||top<0||bot<=top)return{full,trim:null,price,glyphCount};
  const last=gs.at(-1),prev=gs.at(-2),widths=gs.slice(0,-1).map(g=>g.end-g.start+1).sort((a,b)=>a-b),med=widths[Math.floor(widths.length/2)],height=bot-top+1;
- if(last.end-last.start+1<med*1.13&&last.end<w*.95)return{full,trim:null,price};
+ if(last.end-last.start+1<med*1.13&&last.end<w*.95)return{full,trim:null,price,glyphCount};
  const left=Math.max(0,gs[0].start-Math.round(height*.19)),right=Math.min(last.start-1,prev.end+Math.round(height*.19)),y0=Math.max(0,top-Math.round(height*.19)),y1=Math.min(h,bot+Math.round(height*.19));
- if(right-left<15||y1-y0<15)return{full,trim:null,price};
+ if(right-left<15||y1-y0<15)return{full,trim:null,price,glyphCount};
  const pad=Math.max(8,Math.round(height*.08)),trim=canvasOf(right-left+2*pad,y1-y0+2*pad),tx=trim.getContext('2d');tx.fillStyle='white';tx.fillRect(0,0,trim.width,trim.height);tx.drawImage(full,left,y0,right-left,y1-y0,pad,pad,right-left,y1-y0);
- return{full,trim,price};
+ return{full,trim,price,glyphCount};
 }
 window.NumberView={makeViews,inspect};
 })();

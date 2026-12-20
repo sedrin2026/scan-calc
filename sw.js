@@ -1,4 +1,4 @@
-const CACHE='scan-calc-v12-shell',FILES=['./','./index.html','./style.css?v=12','./calc.js?v=12','./app.js?v=12','./hand-model.js?v=12','./hand-read.js?v=12','./number-view.js?v=12','./manifest.webmanifest','./icon-192.png','./icon-512.png'];
+const CACHE='scan-calc-v13-shell',FILES=['./','./index.html','./style.css?v=13','./calc.js?v=13','./app.js?v=13','./hand-model.js?v=13','./hand-read.js?v=13','./number-view.js?v=13','./manifest.webmanifest','./icon-192.png','./icon-512.png'];
 self.addEventListener('install',e=>e.waitUntil(caches.open(CACHE).then(c=>c.addAll(FILES)).then(()=>self.skipWaiting())));
 self.addEventListener('activate',e=>e.waitUntil(caches.keys().then(keys=>Promise.all(keys.filter(k=>k.startsWith('scan-calc-')&&k!==CACHE).map(k=>caches.delete(k)))).then(()=>self.clients.claim())));
 self.addEventListener('fetch',e=>{
