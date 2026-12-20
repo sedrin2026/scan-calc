@@ -1,16 +1,32 @@
-SCAN CALC（スキャン電卓） V16
+SCAN CALC（スキャン電卓） V17
 水色ネオン・スケルトンUI / Android Chrome・GitHub Pages向け
 
 【スマホから公開】
 1. GitHub https://github.com/new で新しい公開リポジトリを作成。
    名前：scan-calc
-2. ZIPを解凍し、中の12ファイルを新しいリポジトリのルートにアップロード（main）。
+2. ZIPを解凍し、中の14ファイルを新しいリポジトリのルートにアップロード（main）。
 3. Settings → Pages → Build and deployment → Source を Deploy from a branch
    → Branch main / (root) → Save。
 4. Pagesの公開URLをChromeで開く（HTTPS）。例：
    https://sedrin2026.github.io/scan-calc/
    公開URLはGitHubのSettings→Pagesで確認。
    Actionsの手動音声生成は不要です。
+
+【V17：スマホ内の数字専用AI】
+・小さい数字枠では、独自の学習済み数字モデルを先に使います。
+  0〜9と小数点を対象とし、複数の濃淡処理で一致した高信頼候補を
+  タップ確定で表示します。数字を確定するまで計算式を変えません。
+・学習には手書き数字の公開データ（scikit-learn load_digits）と生成したさまざまな字体・
+  傾き・太さを使用。文字や記号の誤認識を減らす拒否クラスも学習。
+・単一数字画像の独立テストは手書き91.0%、字体92.3%。
+  これは実店舗の値札やスマホでの読取精度を保証するものではありません。
+・数字AIは外部サービスの呼び出しなしで動きます。苦手な画像、
+  税込と税抜が混在する画像、漢字の半額や割引シールについては
+  従来のOCRで解析します（OCRエンジン初回取得時は要通信）。
+・PHOTOの範囲指定にも数字AIを適用。計算、割引、全体読み取り、
+  長い数式などV16までの機能を維持。
+・14ファイルの上書きが必要（digit-model.js、digit-read.jsが新規）。
+  画面下部はV17です。
 
 【V16：ライブ精密スキャン・自由な範囲指定】
 ・LIVEの「数字枠」で中央に小さな枠を出せます。

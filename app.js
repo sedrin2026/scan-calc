@@ -86,6 +86,7 @@ async function readNumeric(views,token,epoch){
  const countOK=x=>!views.glyphCount||x?.kind==='number'&&Number.isInteger(x.n)&&String(x.n).length===views.glyphCount;
  try{
   if(views.price){
+    if(offerLocalDigit(views.price,views.glyphCount))return true;
     // The expanded local model is fast on isolated glyphs. Offer only a strong
     // digit candidate, never calculate until the user confirms it.
     let hand=null;try{hand=window.HandRead?.read(views.price)||null}catch{}
@@ -168,7 +169,7 @@ async function startCamera(){
    schedule(token,100);
    try{await preparing}catch(e){if(active&&token===session){if(window.HandRead){status('通常OCRを準備できません。数字の簡易認識で続行します。','warn');return}throw e}}
    if(!active||token!==session)return;
-   if($('scanOk').hidden)status('枠内に数字または割引シールを入れてください');
+   if($('scanOk').hidden&&!manualCandidate)status(focusPoint?'小さい枠に価格の数字だけを合わせてください':'枠内に数字または割引シールを入れてください');
  }catch(e){
    if(token!==session)return;stopCamera(e.name==='NotAllowedError'?'カメラの許可がありません。ブラウザ設定を確認してください。':'認識を開始できません。通信・カメラを確認し再試行してください。');
    $('status').classList.add('warn');
@@ -209,6 +210,20 @@ function focusImage(source,mode){
  for(let i=0;i<gray.length;i++){const k=i*4,v=Math.max(0,Math.min(255,Math.round((gray[i]-lo)*255/range))),out=mode===0?v:(v<cut?0:255);d[k]=d[k+1]=d[k+2]=out;d[k+3]=255}
  ctx.putImageData(img,0,0);
  const pad=Math.max(10,Math.round(h*.10)),out=document.createElement('canvas');out.width=w+2*pad;out.height=h+2*pad;const ox=out.getContext('2d');ox.fillStyle='white';ox.fillRect(0,0,out.width,out.height);ox.drawImage(source,pad,pad);return out;
+}
+// Local digit AI is used first only inside a deliberately selected number region,
+ // not on general packaging or stickers. All candidates still require user confirmation.
+function localDigit(source,glyphCount=0){
+ let r;try{r=window.DigitRead?.read(source)}catch{return null}
+ if(!r?.high||r.conflict||r.count<2||r.confidence<.90)return null;
+ const x=numericCandidate(r.text);
+ if(x?.kind!=='number'||(x.n<10&&r.confidence<.98)||glyphCount&&String(x.n).replace(/\D/g,'').length!==glyphCount)return null;
+ return {x,confidence:r.confidence};
+}
+function offerLocalDigit(source,glyphCount=0){
+ const r=localDigit(source,glyphCount);if(!r)return false;
+ preview('数字AI候補：'+resultLabel(r.x)+'（確認してください）',r.x);
+ return !!manualCandidate;
 }
 function onFocusedOCR(data){
  const text=String(data.text||'').trim(),x=numericCandidate(text),c=Number(data.confidence||0),sig=ScanCalc.signature(x);
@@ -354,7 +369,7 @@ function onOCR(data,handSuggestion=null,deferUnlock=false){
 }
 async function scan(token){
  if(!active||token!==session||document.hidden)return;
- if(manualCandidate&&candidateRetries<=0){schedule(token,180);return}
+ if(manualCandidate&&(focusPoint||candidateRetries<=0)){schedule(token,180);return}
  if(selectionDrag?.moved||busy||!getFrame()){schedule(token,140);return}
  busy=true;
  try{
@@ -364,6 +379,7 @@ async function scan(token){
       const suggestion=ScanCalc.analyze(handwritten.text),sig=ScanCalc.signature(suggestion);
       if(sig&&sig!==locked)preview('手書き候補 '+resultLabel(suggestion)+' をタップで採用',suggestion);
     }
+    if(focusPoint&&!manualCandidate&&offerLocalDigit(canvas)){pass++;return}
     if(!worker)return;
     const epoch=readEpoch,mode=pass%3;
     if(focusPoint){
@@ -471,6 +487,7 @@ async function analyzePhoto(source,region,rev,epoch){
  try{
    while(busy&&current())await new Promise(r=>setTimeout(r,60));
    if(!current())return;
+   if(region&&offerLocalDigit(photoCopy(source,region,1050)))return;
    const w=await initWorker();if(!current())return;
    const votes=[];
    for(let p=0;p<3;p++){
