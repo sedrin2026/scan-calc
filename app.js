@@ -1,7 +1,8 @@
 'use strict';
 const $=id=>document.getElementById(id),engine=ScanCalc.create(),video=$('video'),scanner=$('scanner'),canvas=document.createElement('canvas'),ctx=canvas.getContext('2d',{willReadFrequently:true});
 const OCR_URL='https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/tesseract.min.js', WORKER_URL='https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/worker.min.js', CORE_URL='https://cdn.jsdelivr.net/npm/tesseract.js-core@5.1.1';
-let stream=null,worker=null,workerPromise=null,scriptPromise=null,active=false,session=0,timer=0,busy=false,stable='',hits=0,empty=0,locked='',lastPrice=null,blockedPrice=null,pass=0,manualCandidate=null,readEpoch=0,numericWorker=null,numericPromise=null,numericFailures=0,numericEmpty=0,numericTimer=0,candidateRetries=0;
+let stream=null,worker=null,workerPromise=null,scriptPromise=null,active=false,session=0,timer=0,busy=false,stable='',hits=0,empty=0,locked='',lastPrice=null,blockedPrice=null,pass=0,manualCandidate=null,readEpoch=0,numericWorker=null,numericPromise=null,numericFailures=0,numericEmpty=0,numericTimer=0,candidateRetries=0,focusPoint=null,focusReads=[];
+let photoCanvas=null,photoURL=null,photoRevision=0,photoTask=Promise.resolve(),photoRegion=null;
 try{engine.setMode(localStorage.getItem('scan-calc-mode')||'sequential')}catch{}
 function status(t,type=''){const e=$('status');e.textContent=t;e.className='status '+type}
 function render(){
@@ -123,13 +124,31 @@ async function readNumeric(views,token,epoch){
 function clearCandidate(){
  manualCandidate=null;candidateRetries=0;$('ocrPreview').disabled=true;$('candidateRow').hidden=true;
 }
-function resetDetection(){++readEpoch;stable='';hits=0;empty=0;clearCandidate();}
+function resetDetection(){++readEpoch;stable='';hits=0;empty=0;focusReads=[];clearCandidate();}
+const FOCUS_W=.14,FOCUS_H=.20;
+function focusBounds(x,y){
+ x=Math.max(FOCUS_W/2,Math.min(1-FOCUS_W/2,x));y=Math.max(FOCUS_H/2,Math.min(1-FOCUS_H/2,y));
+ return {left:x-FOCUS_W/2,top:y-FOCUS_H/2,width:FOCUS_W,height:FOCUS_H};
+}
+function applyFocus(point){
+ focusPoint=point;if(point)pass=1;const f=$('focus'),style=f.style;
+ scanner.classList.toggle('focused',!!point);
+ $('wideScan').hidden=!point;$('focusGuide').textContent=point?'価格だけ枠内へ':'数字タップで絞る';
+ if(style){
+   if(point){style.left=(point.left*100)+'%';style.top=(point.top*100)+'%';style.width=(point.width*100)+'%';style.height=(point.height*100)+'%';style.right='auto';style.bottom='auto'}
+   else{for(const k of ['left','top','width','height','right','bottom'])style[k]=''}
+ }
+ resetDetection();clearScanBadge();
+ if(active)status(point?'小さい枠に価格の数字だけを合わせてください':'全体スキャン：価格や割引シールにかざしてください');
+}
+
 function stopCamera(message='スキャン停止中。タップで再開できます。'){
  idleNumeric();
- active=false;++session;clearTimeout(timer);if(stream){stream.getTracks().forEach(t=>t.stop());stream=null}video.srcObject=null;scanner.classList.remove('active','success');$('scanOk').hidden=true;$('cover').hidden=false;$('live').hidden=true;resetDetection();status(message);
+ active=false;++session;clearTimeout(timer);if(stream){stream.getTracks().forEach(t=>t.stop());stream=null}video.srcObject=null;applyFocus(null);scanner.classList.remove('active','success');$('scanOk').hidden=true;$('cover').hidden=false;$('live').hidden=true;resetDetection();status(message);
 }
 async function startCamera(){
  if(active)return;
+ const rev=photoRevision;await photoTask;if(photoCanvas||photoURL||rev!==photoRevision||active)return;
  if(!navigator.mediaDevices?.getUserMedia){status('HTTPSの公開URLで開いてください。手動入力も利用できます。','warn');return}
  active=true;clearTimeout(numericTimer);numericFailures=0;clearScanBadge();$('ocrRaw').textContent='読取文字：―';const token=++session;status('カメラの使用を許可してください');
  $('cover').hidden=true;scanner.classList.add('active');$('live').hidden=false;
@@ -154,9 +173,10 @@ function getFrame(){
  if(!vw||!vh||!r.width||!r.height)return false;
  // Match the visible object-fit:cover preview and its aqua scan frame.
  const scale=Math.max(r.width/vw,r.height/vh),visibleW=r.width/scale,visibleH=r.height/scale;
- const sx=(vw-visibleW)/2+visibleW*.08,sy=(vh-visibleH)/2+visibleH*.13,sw=visibleW*.84,sh=visibleH*.74;
+ const f=focusPoint||{left:.08,top:.13,width:.84,height:.74};
+ const sx=(vw-visibleW)/2+visibleW*f.left,sy=(vh-visibleH)/2+visibleH*f.top,sw=visibleW*f.width,sh=visibleH*f.height;
  const quick=pass%3===0&&!!worker&&numericFailures===0;
- const factor=Math.min(1.8,(quick?760:1000)/sw,(quick?560:740)/sh);canvas.width=Math.max(1,Math.round(sw*factor));canvas.height=Math.max(1,Math.round(sh*factor));
+ const factor=focusPoint?Math.min(6,Math.max(1,450/sw),700/sh):Math.min(1.8,(quick?760:1000)/sw,(quick?560:740)/sh);canvas.width=Math.max(1,Math.round(sw*factor));canvas.height=Math.max(1,Math.round(sh*factor));
  ctx.drawImage(video,sx,sy,sw,sh,0,0,canvas.width,canvas.height);return true;
 }
 // Local luminance preprocessing: normalize shadows before OCR. No image is saved.
@@ -173,6 +193,26 @@ function enhanceFrame(mode){
   p[j]=p[j+1]=p[j+2]=v;p[j+3]=255;
  }}
  ctx.putImageData(img,0,0);
+}
+function focusImage(source,mode){
+ const w=source.width,h=source.height,ctx=source.getContext('2d'),img=ctx.getImageData(0,0,w,h),d=img.data,gray=new Uint8Array(w*h),hist=new Uint32Array(256);
+ for(let i=0;i<gray.length;i++){const k=i*4,v=(d[k]*77+d[k+1]*150+d[k+2]*29)>>8;gray[i]=v;hist[v]++}
+ const pct=p=>{let n=0;for(let k=0;k<256;k++){n+=hist[k];if(n>=w*h*p)return k}return 255};
+ const lo=pct(.008),hi=pct(.992),range=Math.max(30,hi-lo);
+ const cut=mode===1?115:140;
+ for(let i=0;i<gray.length;i++){const k=i*4,v=Math.max(0,Math.min(255,Math.round((gray[i]-lo)*255/range))),out=mode===0?v:(v<cut?0:255);d[k]=d[k+1]=d[k+2]=out;d[k+3]=255}
+ ctx.putImageData(img,0,0);
+ const pad=Math.max(10,Math.round(h*.10)),out=document.createElement('canvas');out.width=w+2*pad;out.height=h+2*pad;const ox=out.getContext('2d');ox.fillStyle='white';ox.fillRect(0,0,out.width,out.height);ox.drawImage(source,pad,pad);return out;
+}
+function onFocusedOCR(data){
+ const text=String(data.text||'').trim(),x=numericCandidate(text),c=Number(data.confidence||0),sig=ScanCalc.signature(x);
+ if(manualCandidate)return;
+ $('ocrRaw').textContent='価格拡大：'+(text||'―')+(text?' ('+Math.round(c)+'%)':'');
+ if(!sig||x.kind!=='number'||c<25){focusReads.push('');if(focusReads.length>3)focusReads.shift();status('数字だけを小さい枠へ。反射を避けてください');return}
+ focusReads.push(sig);if(focusReads.length>3)focusReads.shift();const hits=focusReads.filter(v=>v===sig).length;
+ if(c>=75&&x.n>=10||hits>=2&&c>=30&&(x.n>=10||c>=75)){
+   preview('拡大読取候補：'+resultLabel(x),x);
+ }else status('価格を再確認しています…');
 }
 function schedule(token,delay=180){clearTimeout(timer);timer=setTimeout(()=>scan(token),delay)}
 // A recognized discount must apply to the existing total, never to a stray digit in its image.
@@ -222,7 +262,7 @@ $('ocrPreview').onclick=()=>{
 };
 $('rejectCandidate').onclick=()=>{
  const x=manualCandidate;resetDetection();if(x)locked=ScanCalc.signature(x);
- status('候補を取り消しました。枠を合わせ直してください');
+ status(photoCanvas?'候補を取り消しました。写真の数字をタップするかPHOTOで撮り直してください':'候補を取り消しました。枠を合わせ直してください');
 };
 function tryAutoCombined(x,confidence){
  if(x?.kind!=='combined'||x.manualOnly)return false;
@@ -247,6 +287,7 @@ function analyzeOCR(data){
  if(strict?.kind==='ambiguous'&&!/複数の価格|金額が複数/.test(strict.reason||''))return strict;
  const p=info?.candidate;
  if(p){
+   if(p.n<10)return {kind:'ambiguous',reason:'数字をタップして価格部分だけを絞ってください'};
    // Recombine only a discount read on this same OCR frame, never a leftover sticker.
    let d=strict?.kind==='discount'?strict.discount:null;
    if(!d&&strict?.kind==='ambiguous'){
@@ -280,7 +321,7 @@ function onOCR(data,handSuggestion=null,deferUnlock=false){
  const agreed=!!(sig&&handSig===sig&&handSuggestion.confidence>=.80);
  const conflict=!!(sig&&handSig&&handSig!==sig&&handSuggestion.high);
  const threshold=agreed?20:25;
- if(x?.geometry&&Math.max(confidence,x.wordConfidence||0)>=12){preview('大きな数字の候補：'+resultLabel(x),x);return}
+ if(x?.geometry&&Math.max(confidence,x.wordConfidence||0)>=25){preview('大きな数字の候補：'+resultLabel(x),x);return}
  if(x?.recovered&&confidence>=12){preview('数字候補：'+resultLabel(x),x);return}
  if(!sig||confidence<threshold){
    stable='';hits=0;
@@ -301,7 +342,7 @@ function onOCR(data,handSuggestion=null,deferUnlock=false){
  }
  const bareSmall=x.kind==='number'&&x.n<10&&!engine.state.hasValue;
  const required=(agreed||confidence>=55)?1:2;
- if(bareSmall&&!agreed){if(confidence>=55)preview('1桁の価格を確認',x);status('価格を確認してください');return}
+ if(bareSmall&&!agreed){if(confidence>=85)preview('1桁の価格を確認',x);status('価格を確認してください');return}
  if(hits<required){status('認識候補：'+resultLabel(x));preview('候補 '+resultLabel(x)+' をタップで採用',x);return}
  submitCandidate(x,sig);
 }
@@ -312,13 +353,21 @@ async function scan(token){
  busy=true;
  try{
     let handwritten=null;
-    if(!worker){try{handwritten=window.HandRead?.read(canvas)||null}catch{}}
+    if(!worker&&!focusPoint){try{handwritten=window.HandRead?.read(canvas)||null}catch{}}
     if(!worker&&handwritten?.complete&&handwritten.high){
       const suggestion=ScanCalc.analyze(handwritten.text),sig=ScanCalc.signature(suggestion);
       if(sig&&sig!==locked)preview('手書き候補 '+resultLabel(suggestion)+' をタップで採用',suggestion);
     }
     if(!worker)return;
     const epoch=readEpoch,mode=pass%3;
+    if(focusPoint){
+      if(manualCandidate)return;
+      const w=numericWorker||worker,view=focusImage(canvas,mode);pass++;
+      await w.setParameters({tessedit_pageseg_mode:'8',tessedit_char_whitelist:'0123456789.,'});
+      const {data}=await w.recognize(view);
+      if(active&&token===session&&epoch===readEpoch)onFocusedOCR(data);
+      return;
+    }
     if(manualCandidate)candidateRetries--;
     let rawCanvas=canvas;
     if(mode!==0&&!manualCandidate){rawCanvas=document.createElement('canvas');rawCanvas.width=canvas.width;rawCanvas.height=canvas.height;rawCanvas.getContext('2d').drawImage(canvas,0,0)}
@@ -367,7 +416,133 @@ async function scan(token){
    busy=false;if(active&&token===session)schedule(token,80);
  }
 }
-scanner.onclick=()=>active?stopCamera():startCamera();
+// Still photos are decoded into memory only; the native camera supplies its full-resolution image.
+function closePhoto(){
+ ++photoRevision;photoCanvas=null;photoRegion=null;
+ if(photoURL){URL.revokeObjectURL(photoURL);photoURL=null}
+ $('photoImage').removeAttribute?.('src');$('photoImage').hidden=true;$('photoBar').hidden=true;
+ scanner.classList.remove('photo-mode');$('photoOpen').classList.remove('selected');
+ applyFocus(null);$('cover').hidden=false;
+}
+function photoLayout(){
+ const r=scanner.getBoundingClientRect(),scale=Math.min(r.width/photoCanvas.width,r.height/photoCanvas.height);
+ const w=photoCanvas.width*scale,h=photoCanvas.height*scale;
+ return {rect:r,w,h,left:(r.width-w)/2,top:(r.height-h)/2};
+}
+function setPhotoRegion(region){
+ photoRegion=region;scanner.classList.toggle('focused',!!region);
+ $('photoWide').hidden=!region;
+ const f=$('focus').style;
+ if(region&&f){const l=photoLayout();f.left=(l.left+region.left*l.w)+'px';f.top=(l.top+region.top*l.h)+'px';f.width=(region.width*l.w)+'px';f.height=(region.height*l.h)+'px';f.right='auto';f.bottom='auto'}
+ else if(f)for(const k of ['left','top','width','height','right','bottom'])f[k]='';
+}
+function photoCopy(source,region,maxSize=1800){
+ const b=region||{left:0,top:0,width:1,height:1},w=source.width*b.width,h=source.height*b.height;
+ const scale=Math.min(maxSize/Math.max(w,h),region?3:1),c=document.createElement('canvas');
+ c.width=Math.max(1,Math.round(w*scale));c.height=Math.max(1,Math.round(h*scale));
+ c.getContext('2d').drawImage(source,source.width*b.left,source.height*b.top,w,h,0,0,c.width,c.height);return c;
+}
+function photoVote(data,region){
+ const info=window.NumberView?.inspect?.(data),raw=String(data.text||'').normalize('NFKC');
+ const x=region?numericCandidate(raw):analyzeOCR(data),sig=ScanCalc.signature(x);
+ if(!sig)return null;
+ const n=x.n,confidence=Math.max(Number(data.confidence)||0,info?.candidate?.n===n?Number(info.candidate.confidence)||0:0);
+ const tax=!!(x.kind!=='discount'&&(info?.candidate?.tax&&info.candidate.n===n||new RegExp('税込(?:み|価格)?[\\s:：￥¥(]*'+String(n).replace('.','\\.')+'(?![0-9])').test(raw)));
+ const explicit=tax||!!(info?.candidate?.explicit&&info.candidate.n===n)||x.kind==='discount'||!!x.priceExplicit||new RegExp(String(n).replace('.','\\.')+'\\s*円').test(raw);
+ if(confidence<25||(!region&&x.kind==='number'&&n<10&&!explicit))return null;
+ return {x,sig,confidence,tax,explicit};
+}
+function photoBest(votes){
+ const groups=new Map();
+ for(const v of votes){const g=groups.get(v.sig);if(g){g.count++;if(v.tax&&!g.tax||v.explicit&&!g.explicit||v.confidence>g.confidence){g.x=v.x}g.tax||=v.tax;g.explicit||=v.explicit;g.confidence=Math.max(g.confidence,v.confidence)}else groups.set(v.sig,{...v,count:1})}
+ const ranked=[...groups.values()].map(v=>({...v,score:(v.tax?150:0)+(v.explicit?55:0)+v.confidence+Math.min(2,v.count-1)*32})).sort((a,b)=>b.score-a.score);
+ const a=ranked[0],b=ranked[1];
+ if(!a||a.confidence<40&&a.count<2||b&&a.score-b.score<22)return null;
+ return a;
+}
+async function analyzePhoto(source,region,rev,epoch){
+ const current=()=>photoCanvas===source&&photoRevision===rev&&readEpoch===epoch;
+ try{
+   while(busy&&current())await new Promise(r=>setTimeout(r,60));
+   if(!current())return;
+   const w=await initWorker();if(!current())return;
+   const votes=[];
+   for(let p=0;p<3;p++){
+     if(!current())return;
+     let image=photoCopy(source,region,region?1050:2000);
+     if(p)image=focusImage(image,p===1?0:2);
+     await w.setParameters({tessedit_pageseg_mode:region?'8':p===1?'6':'11',tessedit_char_whitelist:region?'0123456789.,':'',preserve_interword_spaces:'1'});
+     const {data}=await w.recognize(image,{}, {text:true,blocks:true});
+     if(!current())return;
+     const v=photoVote(data,region);if(v)votes.push(v);
+     $('ocrRaw').textContent='静止画解析 '+(p+1)+'/3：'+String(data.text||'').trim().replace(/\s+/g,' ').slice(0,50);
+     const best=photoBest(votes);
+     if(best&&best.count>=2&&best.confidence>=75)break;
+   }
+   if(!current())return;
+   const best=photoBest(votes);
+   if(!best){status('価格を特定できません。写真の数字をタップして絞るか、撮り直してください','warn');return}
+   const x=contextual(best.x);
+   if(!canOffer(x)){status('追加は演算キーを押してPHOTOで次の撮影へ','warn');return}
+   if(best.count>=2&&best.confidence>=70&&x.kind==='combined'&&!x.manualOnly&&best.explicit){
+     stable=ScanCalc.signature(x);hits=1;if(tryAutoCombined(x,best.confidence))return;
+   }
+   preview('静止画の読取候補：'+resultLabel(x),x);
+   if(!manualCandidate)status('確定済みです。次の操作へ進んでください');
+ }catch(e){if(current())status('写真の解析に失敗しました。通信を確認して撮り直してください','warn')}
+}
+function requestPhotoAnalysis(){
+ const source=photoCanvas,region=photoRegion,rev=++photoRevision;
+ resetDetection();clearScanBadge();const epoch=readEpoch;
+ status('静止画の文字を解析中…');$('ocrRaw').textContent='読取文字：―';
+ photoTask=photoTask.catch(()=>{}).then(()=>analyzePhoto(source,region,rev,epoch));
+}
+$('photoOpen').onclick=()=>{
+ if(manualCandidate){status('先に候補を確定するか、×で取り消してください','warn');return}
+ if(photoCanvas||photoURL)closePhoto();
+ stopCamera('撮影してください。撮影後に写真を解析します。');
+ $('photoFile').click();
+};
+$('photoFile').onchange=()=>{
+ const input=$('photoFile'),file=input.files?.[0];input.value='';if(!file)return;
+ closePhoto();const rev=++photoRevision,url=URL.createObjectURL(file);photoURL=url;
+ status('写真を読み込んでいます…');const im=new Image();
+ im.onload=()=>{
+   if(rev!==photoRevision)return;
+   try{
+     const scale=Math.min(1,2800/Math.max(im.naturalWidth,im.naturalHeight));
+     const c=document.createElement('canvas');c.width=Math.max(1,Math.round(im.naturalWidth*scale));c.height=Math.max(1,Math.round(im.naturalHeight*scale));
+     c.getContext('2d').drawImage(im,0,0,c.width,c.height);photoCanvas=c;
+     $('photoImage').src=url;$('photoImage').hidden=false;$('photoBar').hidden=false;$('cover').hidden=true;
+     scanner.classList.add('photo-mode');$('photoOpen').classList.add('selected');
+     locked='';blockedPrice=null;setPhotoRegion(null);requestPhotoAnalysis();
+   }catch{closePhoto();status('写真を読み込めません。撮り直してください','warn')}
+ };
+ im.onerror=()=>{if(rev===photoRevision){closePhoto();status('写真を開けませんでした','warn')}};
+ im.src=url;
+};
+function photoTap(e){
+ if(e?.target?.id==='photoBack'){
+   closePhoto();const rev=photoRevision;photoTask.then(()=>{if(rev===photoRevision&&!photoCanvas)startCamera()});return;
+ }
+ if(e?.target?.id==='photoWide'){setPhotoRegion(null);locked='';blockedPrice=null;requestPhotoAnalysis();return}
+ if(e?.target?.id==='photoGuide'||e?.target?.id==='photoBar'||!Number.isFinite(e?.clientX))return;
+ const {rect,w,h,left,top}=photoLayout(),x=(e.clientX-rect.left-left)/w,y=(e.clientY-rect.top-top)/h;
+ if(x<0||x>1||y<0||y>1)return;
+ // The crop includes neighboring digits but avoids most surrounding packaging.
+ const rw=.24,rh=Math.min(.38,Math.max(.07,photoCanvas.width*rw/photoCanvas.height/2.3));
+ setPhotoRegion({left:Math.max(0,Math.min(1-rw,x-rw/2)),top:Math.max(0,Math.min(1-rh,y-rh/2)),width:rw,height:rh});
+ locked='';blockedPrice=null;requestPhotoAnalysis();
+}
+scanner.onclick=e=>{
+ if(photoCanvas){photoTap(e);return}
+ if(!active){startCamera();return}
+ if(!e||e.target?.id==='stopScan'||!Number.isFinite(e.clientX)||!Number.isFinite(e.clientY)){stopCamera();return}
+ if(e.target?.id==='wideScan'){applyFocus(null);return}
+ if(e.target?.id==='focusGuide'||e.target?.id==='live')return;
+ const r=scanner.getBoundingClientRect();
+ if(r.width&&r.height)applyFocus(focusBounds((e.clientX-r.left)/r.width,(e.clientY-r.top)/r.height));
+};
 document.querySelectorAll('[data-key]').forEach(b=>b.onclick=()=>{
  const op=b.dataset.key;
  if(manualCandidate){if(op==='='&&engine.state.hasValue&&!engine.state.pending){resetDetection()}else{status('先に読み取り候補を確定するか、×で取り消してください','warn');return}}
@@ -375,7 +550,7 @@ document.querySelectorAll('[data-key]').forEach(b=>b.onclick=()=>{
  feedback(engine.key(op));resetDetection();
 });
 $('display').onclick=()=>{
- stopCamera('手動入力モード');$('manual').value='';$('manualFormula').value='';$('advancedStatus').textContent='';render();$('entryStatus').textContent='';$('entry').showModal();
+ if(photoCanvas||photoURL)closePhoto();stopCamera('手動入力モード');$('manual').value='';$('manualFormula').value='';$('advancedStatus').textContent='';render();$('entryStatus').textContent='';$('entry').showModal();
 };
 $('manualApply').onclick=()=>{
  const raw=$('manual').value.normalize('NFKC').replace(/,/g,'').trim();
@@ -396,7 +571,7 @@ $('undo').onclick=()=>{const r=engine.undo();render();$('entryStatus').textConte
 $('clear').onclick=()=>{feedback(engine.clear());lastPrice=null;locked='';blockedPrice=null;resetDetection();$('entry').close()};
 $('entry').addEventListener('close',()=>{render()});
 document.addEventListener('visibilitychange',()=>{if(document.hidden&&active)stopCamera('カメラを停止しました。タップで再開。')});
-window.addEventListener('pagehide',()=>{if(active)stopCamera()});
+window.addEventListener('pagehide',()=>{if(active)stopCamera();if(photoCanvas||photoURL)closePhoto()});
 if('serviceWorker'in navigator)navigator.serviceWorker.register('./sw.js').catch(()=>{});
 window.addEventListener('offline',()=>{$('connection').textContent='・オフライン'});
 window.addEventListener('online',()=>{$('connection').textContent='';});

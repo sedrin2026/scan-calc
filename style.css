@@ -100,3 +100,27 @@ dialog{max-height:92dvh;overflow-y:auto}
  .scanner{min-height:100px}
 }
 @media(max-height:550px){.shell{height:auto;min-height:550px}.scanner{flex:1 1 110px}.display{max-height:165px}}
+/* V14: tap the price itself to narrow the scanning region. */
+.livebadge{gap:5px;z-index:3}
+.livebadge #focusGuide{margin-left:0;flex:1;text-align:center;font-size:clamp(9px,2.9vw,13px);color:#d6f7ff}
+.livebadge #wideScan,.livebadge #stopScan{margin-left:0;padding:5px 8px;border:1px solid #87eafb80;border-radius:6px;color:#f0fcff;font-weight:650;white-space:nowrap}
+.scanner.focused .focus{z-index:2}
+.scanner.focused .focus i{width:11px;height:11px;border-width:2px;border-radius:2px}
+.scanner.focused .focus::before{border-radius:4px;border:1.5px solid #38e7ff;box-shadow:0 0 0 100vmax #0006;filter:none}
+.scanner.focused .scanline{display:none}
+.scanner.focused.success .focus::before{border-color:#80ff96}
+
+/* V15: real still-image mode, without changing the six arithmetic keys. */
+header{display:flex;align-items:center;justify-content:center;gap:10px}
+header h1{font-size:clamp(22px,6vw,33px);letter-spacing:.13em}
+.photo-open{flex:none;min-height:35px;padding:5px 10px;border:1px solid #69e6ff;border-radius:7px;background:linear-gradient(140deg,#0a5066,#031a27);color:#baf6ff;font-weight:700;font-size:clamp(11px,3.6vw,15px);box-shadow:inset 0 0 9px #1de4ff35;letter-spacing:.045em}
+.photo-open.selected{background:#0a5362;box-shadow:inset 0 0 11px #51eaff80}
+.scanner #photoImage{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;background:#04131d}
+.scanner.photo-mode video{visibility:hidden}
+.scanner.photo-mode .scanline,.scanner.photo-mode .scan-grid{display:none}
+.scanner.photo-mode:not(.focused) .focus{display:none}
+.scanner.photo-mode .scan-cover{display:none}
+.photo-badge{position:absolute;top:7px;left:9px;right:9px;display:flex;align-items:center;gap:6px;z-index:3;color:#d6f7ff;font-size:11px;background:#000b;border-radius:9px;padding:5px 8px}
+.photo-badge #photoGuide{flex:1;text-align:center}
+.photo-badge #photoWide,.photo-badge #photoBack{padding:5px 8px;border:1px solid #87eafb80;border-radius:6px;font-weight:650;color:#f0fcff}
+@media(max-height:550px){header{gap:7px}.photo-open{min-height:32px}}
