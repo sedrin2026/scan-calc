@@ -3,6 +3,7 @@ const $=id=>document.getElementById(id),engine=ScanCalc.create(),video=$('video'
 const OCR_URL='https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/tesseract.min.js', WORKER_URL='https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/worker.min.js', CORE_URL='https://cdn.jsdelivr.net/npm/tesseract.js-core@5.1.1';
 let stream=null,worker=null,workerPromise=null,scriptPromise=null,active=false,session=0,timer=0,busy=false,stable='',hits=0,empty=0,locked='',lastPrice=null,blockedPrice=null,pass=0,manualCandidate=null,readEpoch=0,numericWorker=null,numericPromise=null,numericFailures=0,numericEmpty=0,numericTimer=0,candidateRetries=0,focusPoint=null,focusReads=[];
 let photoCanvas=null,photoURL=null,photoRevision=0,photoTask=Promise.resolve(),photoRegion=null;
+let selectionDrag=null,dragClickUntil=0;
 try{engine.setMode(localStorage.getItem('scan-calc-mode')||'sequential')}catch{}
 function status(t,type=''){const e=$('status');e.textContent=t;e.className='status '+type}
 function render(){
@@ -126,14 +127,19 @@ function clearCandidate(){
 }
 function resetDetection(){++readEpoch;stable='';hits=0;empty=0;focusReads=[];clearCandidate();}
 const FOCUS_W=.14,FOCUS_H=.20;
+const clamp=(v,lo,hi)=>Math.max(lo,Math.min(hi,v));
 function focusBounds(x,y){
  x=Math.max(FOCUS_W/2,Math.min(1-FOCUS_W/2,x));y=Math.max(FOCUS_H/2,Math.min(1-FOCUS_H/2,y));
  return {left:x-FOCUS_W/2,top:y-FOCUS_H/2,width:FOCUS_W,height:FOCUS_H};
 }
+function selectionBounds(x1,y1,x2,y2,minW=.035,minH=.045){
+ const w=clamp(Math.abs(x2-x1),minW,1),h=clamp(Math.abs(y2-y1),minH,1);
+ return {left:clamp((x1+x2-w)/2,0,1-w),top:clamp((y1+y2-h)/2,0,1-h),width:w,height:h};
+}
 function applyFocus(point){
  focusPoint=point;if(point)pass=1;const f=$('focus'),style=f.style;
  scanner.classList.toggle('focused',!!point);
- $('wideScan').hidden=!point;$('focusGuide').textContent=point?'価格だけ枠内へ':'数字タップで絞る';
+ $('wideScan').hidden=false;$('wideScan').textContent=point?'全体':'数字枠';$('focusGuide').textContent=point?'価格だけ枠内へ':'数字をタップ・囲む';
  if(style){
    if(point){style.left=(point.left*100)+'%';style.top=(point.top*100)+'%';style.width=(point.width*100)+'%';style.height=(point.height*100)+'%';style.right='auto';style.bottom='auto'}
    else{for(const k of ['left','top','width','height','right','bottom'])style[k]=''}
@@ -144,7 +150,7 @@ function applyFocus(point){
 
 function stopCamera(message='スキャン停止中。タップで再開できます。'){
  idleNumeric();
- active=false;++session;clearTimeout(timer);if(stream){stream.getTracks().forEach(t=>t.stop());stream=null}video.srcObject=null;applyFocus(null);scanner.classList.remove('active','success');$('scanOk').hidden=true;$('cover').hidden=false;$('live').hidden=true;resetDetection();status(message);
+ active=false;selectionDrag=null;++session;clearTimeout(timer);if(stream){stream.getTracks().forEach(t=>t.stop());stream=null}video.srcObject=null;applyFocus(null);scanner.classList.remove('active','success');$('scanOk').hidden=true;$('cover').hidden=false;$('live').hidden=true;resetDetection();status(message);
 }
 async function startCamera(){
  if(active)return;
@@ -155,7 +161,7 @@ async function startCamera(){
  // Start OCR downloads and camera permission concurrently; retain the worker for later scans.
  const preparing=initWorker();preparing.catch(()=>{});
  try{
-   const s=await navigator.mediaDevices.getUserMedia({audio:false,video:{facingMode:{ideal:'environment'},width:{ideal:1280},height:{ideal:720}}});
+   const s=await navigator.mediaDevices.getUserMedia({audio:false,video:{facingMode:{ideal:'environment'},width:{ideal:1920},height:{ideal:1080}}});
    if(!active||token!==session){s.getTracks().forEach(t=>t.stop());return}stream=s;video.srcObject=s;await video.play();
    if(!active||token!==session)return;
    status('文字認識を準備中… 初回は通信が必要です');
@@ -176,7 +182,7 @@ function getFrame(){
  const f=focusPoint||{left:.08,top:.13,width:.84,height:.74};
  const sx=(vw-visibleW)/2+visibleW*f.left,sy=(vh-visibleH)/2+visibleH*f.top,sw=visibleW*f.width,sh=visibleH*f.height;
  const quick=pass%3===0&&!!worker&&numericFailures===0;
- const factor=focusPoint?Math.min(6,Math.max(1,450/sw),700/sh):Math.min(1.8,(quick?760:1000)/sw,(quick?560:740)/sh);canvas.width=Math.max(1,Math.round(sw*factor));canvas.height=Math.max(1,Math.round(sh*factor));
+ const factor=focusPoint?Math.min(8,Math.max(1,650/sw),900/sh):Math.min(1.8,(quick?760:1000)/sw,(quick?560:740)/sh);canvas.width=Math.max(1,Math.round(sw*factor));canvas.height=Math.max(1,Math.round(sh*factor));
  ctx.drawImage(video,sx,sy,sw,sh,0,0,canvas.width,canvas.height);return true;
 }
 // Local luminance preprocessing: normalize shadows before OCR. No image is saved.
@@ -349,7 +355,7 @@ function onOCR(data,handSuggestion=null,deferUnlock=false){
 async function scan(token){
  if(!active||token!==session||document.hidden)return;
  if(manualCandidate&&candidateRetries<=0){schedule(token,180);return}
- if(busy||!getFrame()){schedule(token,140);return}
+ if(selectionDrag?.moved||busy||!getFrame()){schedule(token,140);return}
  busy=true;
  try{
     let handwritten=null;
@@ -438,7 +444,7 @@ function setPhotoRegion(region){
 }
 function photoCopy(source,region,maxSize=1800){
  const b=region||{left:0,top:0,width:1,height:1},w=source.width*b.width,h=source.height*b.height;
- const scale=Math.min(maxSize/Math.max(w,h),region?3:1),c=document.createElement('canvas');
+ const scale=Math.min(maxSize/Math.max(w,h),region?5:1),c=document.createElement('canvas');
  c.width=Math.max(1,Math.round(w*scale));c.height=Math.max(1,Math.round(h*scale));
  c.getContext('2d').drawImage(source,source.width*b.left,source.height*b.top,w,h,0,0,c.width,c.height);return c;
 }
@@ -510,9 +516,7 @@ $('photoFile').onchange=()=>{
  im.onload=()=>{
    if(rev!==photoRevision)return;
    try{
-     const scale=Math.min(1,2800/Math.max(im.naturalWidth,im.naturalHeight));
-     const c=document.createElement('canvas');c.width=Math.max(1,Math.round(im.naturalWidth*scale));c.height=Math.max(1,Math.round(im.naturalHeight*scale));
-     c.getContext('2d').drawImage(im,0,0,c.width,c.height);photoCanvas=c;
+     im.width=im.naturalWidth;im.height=im.naturalHeight;photoCanvas=im;
      $('photoImage').src=url;$('photoImage').hidden=false;$('photoBar').hidden=false;$('cover').hidden=true;
      scanner.classList.add('photo-mode');$('photoOpen').classList.add('selected');
      locked='';blockedPrice=null;setPhotoRegion(null);requestPhotoAnalysis();
@@ -530,15 +534,62 @@ function photoTap(e){
  const {rect,w,h,left,top}=photoLayout(),x=(e.clientX-rect.left-left)/w,y=(e.clientY-rect.top-top)/h;
  if(x<0||x>1||y<0||y>1)return;
  // The crop includes neighboring digits but avoids most surrounding packaging.
- const rw=.24,rh=Math.min(.38,Math.max(.07,photoCanvas.width*rw/photoCanvas.height/2.3));
+ const rw=.14,rh=Math.min(.30,Math.max(.045,photoCanvas.width*rw/photoCanvas.height/2.1));
  setPhotoRegion({left:Math.max(0,Math.min(1-rw,x-rw/2)),top:Math.max(0,Math.min(1-rh,y-rh/2)),width:rw,height:rh});
  locked='';blockedPrice=null;requestPhotoAnalysis();
 }
+function selectionCoords(e,photo){
+ if(photo){
+   const {rect,w,h,left,top}=photoLayout();
+   return {x:clamp((e.clientX-rect.left-left)/w,0,1),y:clamp((e.clientY-rect.top-top)/h,0,1)};
+ }
+ const r=scanner.getBoundingClientRect();
+ return {x:clamp((e.clientX-r.left)/r.width,0,1),y:clamp((e.clientY-r.top)/r.height,0,1)};
+}
+function isScanControl(e){
+ return ['stopScan','wideScan','focusGuide','live','photoBack','photoWide','photoGuide','photoBar'].includes(e.target?.id);
+}
+scanner.addEventListener('pointerdown',e=>{
+ if((!active&&!photoCanvas)||isScanControl(e)||e.button!==0||!e.isPrimary)return;
+ const photo=!!photoCanvas,r=scanner.getBoundingClientRect();
+ if(!r.width||!r.height)return;
+ const a=selectionCoords(e,photo);
+ selectionDrag={photo,a,x:e.clientX,y:e.clientY,id:e.pointerId,moved:false};
+});
+scanner.addEventListener('pointermove',e=>{
+ const d=selectionDrag;if(!d||d.id!==e.pointerId)return;
+ if(!d.moved&&Math.hypot(e.clientX-d.x,e.clientY-d.y)<10)return;
+ if(!d.moved){
+   d.moved=true;resetDetection();clearScanBadge();++photoRevision;
+   try{scanner.setPointerCapture(e.pointerId)}catch{}
+ }
+ const b=selectionCoords(e,d.photo),region=selectionBounds(d.a.x,d.a.y,b.x,b.y);
+ if(d.photo)setPhotoRegion(region);else applyFocus(region);
+ status('数字だけを囲んで指を離してください');
+});
+function finishSelection(e,cancel=false){
+ const d=selectionDrag;if(!d||d.id!==e.pointerId)return;
+ selectionDrag=null;
+ if(!d.moved)return;
+ dragClickUntil=Date.now()+450;
+ try{scanner.releasePointerCapture(e.pointerId)}catch{}
+ if(d.photo&&photoCanvas){
+   if(!cancel){const b=selectionCoords(e,true);setPhotoRegion(selectionBounds(d.a.x,d.a.y,b.x,b.y))}
+   locked='';blockedPrice=null;requestPhotoAnalysis();
+ }else if(active){
+   if(!cancel){const b=selectionCoords(e,false);applyFocus(selectionBounds(d.a.x,d.a.y,b.x,b.y))}
+   status('小さい枠の数字だけを解析しています');
+ }
+}
+scanner.addEventListener('pointerup',e=>finishSelection(e));
+scanner.addEventListener('pointercancel',e=>finishSelection(e,true));
+scanner.addEventListener('pointerleave',e=>{if(selectionDrag&&!selectionDrag.moved)selectionDrag=null});
 scanner.onclick=e=>{
+ if(Date.now()<dragClickUntil&&!isScanControl(e||{}))return;
  if(photoCanvas){photoTap(e);return}
  if(!active){startCamera();return}
  if(!e||e.target?.id==='stopScan'||!Number.isFinite(e.clientX)||!Number.isFinite(e.clientY)){stopCamera();return}
- if(e.target?.id==='wideScan'){applyFocus(null);return}
+ if(e.target?.id==='wideScan'){applyFocus(focusPoint?null:focusBounds(.5,.5));return}
  if(e.target?.id==='focusGuide'||e.target?.id==='live')return;
  const r=scanner.getBoundingClientRect();
  if(r.width&&r.height)applyFocus(focusBounds((e.clientX-r.left)/r.width,(e.clientY-r.top)/r.height));
